@@ -4166,12 +4166,23 @@ document.getElementById('hotModeSwitch').querySelectorAll('button').forEach(b =>
   });
 });
 
-// 排序切换按钮
+// 排序切换按钮：点击立即重新加载（silent=true 跳过 loading flash）
 document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(b => {
   b.addEventListener('click', () => {
+    if (hotSort === b.dataset.sort) return; // 同一项重复点击不重载
     hotSort = b.dataset.sort;
     document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(x => x.classList.toggle('active', x===b));
+    // 在已有数据基础上立即拉取新排序（silent=不闪 skeleton/flash，避免视觉跳动）
+    loadHot(true);
   });
+});
+
+// 天数/数量输入框：失焦或回车时自动重新加载
+['hotDays', 'hotLimit'].forEach(id => {
+  const el = document.getElementById(id);
+  el.addEventListener('change', () => loadHot(true));     // 失焦/数值变更
+  el.addEventListener('blur',   () => loadHot(true));     // 兜底：某些浏览器 change 不触发
+  el.addEventListener('keydown', e => { if (e.key === 'Enter') { el.blur(); } });
 });
 
 async function loadHot(silent){
