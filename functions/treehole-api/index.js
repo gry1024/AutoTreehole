@@ -768,18 +768,18 @@ function queryStats() {
 // sort: 'like' = 收藏量降序（默认），'time' = 发布时间降序（最新发布优先）
 const HOT_SORT_MAP = { like: "likenum DESC, pid DESC", time: "timestamp DESC, pid DESC" };
 
-function queryHot(days, limit, minLike, sort) {
+function queryHot(days, limit, minLike, sort, offset = 0) {
   const since = Math.floor(Date.now() / 1000) - days * 86400;
   const orderBy = HOT_SORT_MAP[sort] || HOT_SORT_MAP.like; // 白名单取值，防注入
   if (minLike && minLike > 0) {
     return queryAll(
-      `SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE timestamp >= ? AND likenum >= ? ORDER BY ${orderBy} LIMIT ?`,
-      [since, minLike, limit]
+      `SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE timestamp >= ? AND likenum >= ? ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+      [since, minLike, limit, offset]
     );
   }
   return queryAll(
-    `SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE timestamp >= ? ORDER BY ${orderBy} LIMIT ?`,
-    [since, limit]
+    `SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE timestamp >= ? ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+    [since, limit, offset]
   );
 }
 
@@ -1070,11 +1070,23 @@ function handleStats() { return { ...queryStats() }; }
 
 function handleHot(query) {
   const days = validateInt(query.days, 1, MAX_DAYS, 7);
-  const limit = validateInt(query.limit, 1, MAX_LIMIT, 20);
+  const page = validateInt(query.page, 1, 99999, 1);
+  const pageSize = validateInt(query.page_size, 1, MAX_LIMIT, 50);
+  // 兼容旧版 limit 参数（如有传 limit 则忽略，强制分页模式）
   const minLike = query.min_like ? validateInt(query.min_like, 0, 9999, 0) : 0;
   // 排序规则：like = 收藏量降序（默认），time = 发布时间最近优先
   const sort = query.sort === "time" ? "time" : "like";
-  return { posts: queryHot(days, limit, minLike, sort) };
+  const offset = (page - 1) * pageSize;
+
+  // 统计总数（按相同的 WHERE 条件）
+  const since = Math.floor(Date.now() / 1000) - days * 86400;
+  const totalRow = minLike > 0
+    ? queryOne("SELECT COUNT(*) as c FROM holes WHERE timestamp >= ? AND likenum >= ?", [since, minLike])
+    : queryOne("SELECT COUNT(*) as c FROM holes WHERE timestamp >= ?", [since]);
+  const total = totalRow ? totalRow.c : 0;
+
+  const posts = queryHot(days, pageSize, minLike, sort, offset);
+  return { posts, page, page_size: pageSize, total };
 }
 
 function handleSearch(query) {

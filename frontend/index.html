@@ -315,6 +315,7 @@ select.input{
   font-family:var(--font-sans);
 }
 .btn:hover{background:var(--bg-hover);text-decoration:none}
+.btn.active{background:var(--fg);color:var(--bg)}
 .btn:disabled{opacity:.5;cursor:not-allowed}
 .btn svg{width:16px;height:16px}
 .btn-primary{
@@ -645,6 +646,24 @@ select.input{
 }
 .bubble-toggle svg{width:14px;height:14px;transition:transform .2s}
 .bubble-toggle.expanded svg{transform:rotate(180deg)}
+
+/* ==================== 分页器（热帖页用） ==================== */
+.pager{
+  display:flex;align-items:center;justify-content:center;
+  gap:8px;flex-wrap:wrap;
+  padding:20px 0 12px;margin-top:8px;
+  border-top:1px solid var(--divider-subtle);
+}
+.pager-summary{
+  font-size:0.867rem;color:var(--fg-secondary);
+  font-family:var(--font-sans);font-weight:300;
+  margin-right:8px;
+}
+.pager-dots{
+  color:var(--fg-tertiary);
+  padding:0 4px;
+  font-family:var(--font-sans);
+}
 
 /* ==================== 帖子列表 · 细横线分割 ==================== */
 .post-list{
@@ -2357,14 +2376,6 @@ mark{
         <label>关键词</label>
         <input type="text" id="hotKeyword" class="input" placeholder="如 期末 / 保研 / 选课" maxlength="80">
       </div>
-      <div class="field">
-        <label>天数</label>
-        <input type="number" id="hotDays" class="input input-sm" value="7" min="1" max="365">
-      </div>
-      <div class="field">
-        <label>数量</label>
-        <input type="number" id="hotLimit" class="input input-sm" value="20" min="1" max="500">
-      </div>
       <div class="field" id="hotSortField">
         <label>排序</label>
         <div class="os-sort-switch" id="hotSortSwitch">
@@ -2372,9 +2383,9 @@ mark{
           <button data-sort="time">时间最近</button>
         </div>
       </div>
-      <button class="btn btn-primary" id="loadHot">获取</button>
     </div>
     <div id="hotList"></div>
+    <div id="hotPager" class="pager" style="display:none"></div>
   </section>
 
   <!-- ========== AI 报告 ========== -->
@@ -4185,36 +4196,142 @@ document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(b =>
   el.addEventListener('keydown', e => { if (e.key === 'Enter') { el.blur(); } });
 });
 
-async function loadHot(silent){
-  const days = parseInt(document.getElementById('hotDays').value, 10);
-  const limit = parseInt(document.getElementById('hotLimit').value, 10);
-  if(!days || days < 1 || days > 365){ if(!silent) flash('error', '天数需为 1-365 之间的整数'); return; }
-  if(!limit || limit < 1 || limit > 500){ if(!silent) flash('error', '数量需为 1-500 之间的整数'); return; }
+// 热帖分页状态
+let hotPage = 1;
+const HOT_PAGE_SIZE = 50;        // 每页条数
+const HOT_DAYS = 7;              // 默认最近 7 天（固定，用户不再选择）
 
+async function loadHot(silent){
   const box = document.getElementById('hotList');
-  if(!silent) box.innerHTML = skeletonList();
+  const pager = document.getElementById('hotPager');
+
+  if(!silent){
+    box.innerHTML = skeletonList();
+    pager.style.display = 'none';
+  }
 
   try{
-    let data, keyword = null;
     if(hotMode === 'keyword'){
-      keyword = document.getElementById('hotKeyword').value.trim();
+      const keyword = document.getElementById('hotKeyword').value.trim();
       if(!keyword){ if(!silent) flash('error', '请输入关键词'); return; }
       if(keyword.length > 80){ if(!silent) flash('error', '关键词最多 80 个字符'); return; }
-      data = await api(`/search?keyword=${encodeURIComponent(keyword)}&limit=${limit}&days=${days}`);
-      renderPostList(data.posts, box, keyword);
-      if(!silent) flash('success', `搜索完成：共 ${data.posts?data.posts.length:0} 条模糊匹配 "${keyword}" · 最近 ${days} 天`);
-    }else{
-      data = await api(`/hot?days=${days}&limit=${limit}&sort=${hotSort}`);
-      renderPostList(data.posts, box, null);
+      // 关键词搜索：仍走 /search，按分页参数（每页 50）
+      const data = await api(`/search?keyword=${encodeURIComponent(keyword)}&page=${hotPage}&page_size=${HOT_PAGE_SIZE}&days=${HOT_DAYS}`);
+      renderPostList(data.posts || [], box, keyword);
+      // /search 没有 total 时，>0 条就显示"加载更多"
+      const hasMore = (data.posts || []).length === HOT_PAGE_SIZE;
+      renderHotPager({ page: hotPage, total: null, hasMore });
+      if(!silent) flash('success', `搜索完成：第 ${hotPage} 页 "${keyword}"`);
+    } else {
+      const data = await api(`/hot?days=${HOT_DAYS}&page=${hotPage}&page_size=${HOT_PAGE_SIZE}&sort=${hotSort}`);
+      renderPostList(data.posts || [], box, null);
+      renderHotPager(data);
       const sortLabel = hotSort === 'time' ? '时间最近' : '收藏量降序';
-      if(!silent) flash('success', `已加载热帖：共 ${data.posts?data.posts.length:0} 条 · 最近 ${days} 天 · ${sortLabel}`);
+      if(!silent) flash('success', `已加载：第 ${hotPage} 页 · ${sortLabel} · 共 ${data.total || 0} 条`);
     }
   }catch(e){
-    if(!silent){ box.innerHTML = ''; flash('error', '加载失败：' + e.message); }
+    if(!silent){ box.innerHTML = ''; pager.style.display = 'none'; flash('error', '加载失败：' + e.message); }
   }
 }
-document.getElementById('loadHot').addEventListener('click', loadHot);
-document.getElementById('hotKeyword').addEventListener('keydown', e => { if(e.key==='Enter') loadHot(); });
+
+/** 渲染分页器：
+ *  - total 已知（/hot 返回）：显示"共 N 条 · 第 X/Y 页 + 前后页码按钮"
+ *  - total 未知（/search）：>50 条时显示"加载更多"按钮，否则不显示
+ *  - 仅一页时不显示分页器 */
+function renderHotPager({ page, total, hasMore, page_size: ps }) {
+  const pager = document.getElementById('hotPager');
+  ps = ps || HOT_PAGE_SIZE;
+  pager.innerHTML = '';
+
+  // 总数未知（/search 接口）：按"加载更多"风格
+  if (total === null || total === undefined) {
+    if (!hasMore) { pager.style.display = 'none'; return; }
+    const more = document.createElement('button');
+    more.className = 'btn';
+    more.textContent = '加载更多';
+    more.onclick = () => { hotPage += 1; loadHot(false); };
+    pager.appendChild(more);
+    pager.style.display = 'flex';
+    return;
+  }
+
+  const totalPages = Math.max(1, Math.ceil(total / ps));
+  if (totalPages <= 1) { pager.style.display = 'none'; return; }
+
+  // 统计信息
+  const summary = document.createElement('span');
+  summary.className = 'pager-summary';
+  summary.textContent = `共 ${total} 条 · 第 ${page} / ${totalPages} 页`;
+  pager.appendChild(summary);
+
+  // 上一页
+  const prev = document.createElement('button');
+  prev.className = 'btn btn-sm';
+  prev.textContent = '‹ 上一页';
+  prev.disabled = page <= 1;
+  prev.onclick = () => { if (page > 1) { hotPage = page - 1; loadHot(false); window.scrollTo({top: document.getElementById('panel-hot').offsetTop - 20, behavior:'smooth'}); } };
+  pager.appendChild(prev);
+
+  // 页码按钮（最多显示 7 个，超出用 ...）
+  const pageNum = (p) => {
+    const b = document.createElement('button');
+    b.className = 'btn btn-sm' + (p === page ? ' active' : '');
+    b.textContent = p;
+    b.disabled = p === page;
+    b.onclick = () => { hotPage = p; loadHot(false); window.scrollTo({top: document.getElementById('panel-hot').offsetTop - 20, behavior:'smooth'}); };
+    return b;
+  };
+  const dots = () => {
+    const s = document.createElement('span');
+    s.className = 'pager-dots';
+    s.textContent = '…';
+    return s;
+  };
+  // 智能省略：始终显示首页/末页 + 当前页 ±2
+  const pages = new Set([1, totalPages, page - 1, page, page + 1]);
+  const sorted = [...pages].filter(p => p >= 1 && p <= totalPages).sort((a, b) => a - b);
+  let prev_p = 0;
+  for (const p of sorted) {
+    if (p - prev_p > 1) pager.appendChild(dots());
+    pager.appendChild(pageNum(p));
+    prev_p = p;
+  }
+
+  // 下一页
+  const next = document.createElement('button');
+  next.className = 'btn btn-sm';
+  next.textContent = '下一页 ›';
+  next.disabled = page >= totalPages;
+  next.onclick = () => { if (page < totalPages) { hotPage = page + 1; loadHot(false); window.scrollTo({top: document.getElementById('panel-hot').offsetTop - 20, behavior:'smooth'}); } };
+  pager.appendChild(next);
+
+  pager.style.display = 'flex';
+}
+
+// 默认筛选/关键词匹配切换：重置到第 1 页
+document.getElementById('hotModeSwitch').querySelectorAll('button').forEach(b => {
+  b.addEventListener('click', () => {
+    hotMode = b.dataset.mode;
+    document.getElementById('hotModeSwitch').querySelectorAll('button').forEach(x => x.classList.toggle('active', x===b));
+    document.getElementById('hotKeywordField').style.display = hotMode==='keyword' ? 'flex' : 'none';
+    hotPage = 1;
+    loadHot(false);
+  });
+});
+
+// 排序切换按钮：点击立即重新加载，重置到第 1 页
+document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(b => {
+  b.addEventListener('click', () => {
+    if (hotSort === b.dataset.sort) return;
+    hotSort = b.dataset.sort;
+    document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(x => x.classList.toggle('active', x===b));
+    hotPage = 1;
+    loadHot(true);
+  });
+});
+
+// 关键词输入回车：第 1 页
+document.getElementById('hotKeyword').addEventListener('keydown', e => { if(e.key==='Enter') { hotPage = 1; loadHot(false); } });
 
 /* ==================== AI 报告：加载 Providers ==================== */
 async function loadProviders(){
