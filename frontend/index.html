@@ -2684,6 +2684,9 @@ mark{
 // API 基础路径 — 同源部署下指向 /api，本地调试可改为你自己的后端地址
 const API_BASE = location.origin + '/api';
 
+// 北大树洞平台根地址（平台不支持直达具体帖子，仅跳转平台）
+const TREEHOLE_PORTAL = 'https://treehole.pku.edu.cn/web/';
+
 /* ==================== 内部隐藏入口（/findus/ 与 /findme/）====================
  * 免登录只读预览：跳过登录与承诺遮罩，直接浏览首页/热帖/详情/周报。
  * 不写入任何登录态与浏览记录（不发 track 心跳），所有功能按钮正常显示，
@@ -5107,11 +5110,8 @@ async function loadDetail(pidOverride){
 document.getElementById('loadDetail').addEventListener('click', () => loadDetail());
 document.getElementById('detailPid').addEventListener('keydown', e => { if(e.key==='Enter') loadDetail(); });
 
-// 北大树洞平台根地址（平台不支持直达具体帖子，仅跳转平台）
-const TREEHOLE_PORTAL = 'https://treehole.pku.edu.cn/web/';
-
 /**
- * 将文本中符合洞号格式的数字（#12345 / 洞12345，5 位以上）转为可点击链接。
+ * 将文本中符合洞号格式的数字（#12345 / ##12345 / 洞12345，5 位以上）转为可点击链接。
  * 输入应为已 HTML 转义的文本，因此可安全插入 <a> 标签。
  * 点击链接：自动复制洞号 + 在新标签打开树洞平台。
  */
