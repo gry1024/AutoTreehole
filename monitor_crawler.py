@@ -34,6 +34,9 @@ from pathlib import Path
 # ========== 可调参数 ==========
 # 距最后一次 DB 更新多少秒视为异常（默认 30 分钟 = 1800s；可通过 MONITOR_STALE_SEC 覆盖）
 STALE_THRESHOLD_SEC = int(os.environ.get("MONITOR_STALE_SEC", "1800"))
+# 距最后一条新帖多少秒视为"无新帖"（默认 2 小时 = 7200s；可通过 MONITOR_NO_NEW_POST_SEC 覆盖）
+# 注意：此分支仅通知，不重启爬虫——半夜没人发树洞是正常的
+NO_NEW_POST_THRESHOLD_SEC = int(os.environ.get("MONITOR_NO_NEW_POST_SEC", "7200"))
 # 异常告警邮件推送开关：false=停止邮件推送（仍会检测异常、自动重启、写日志）
 ALERT_MAIL_ENABLED = os.environ.get("ALERT_MAIL_ENABLED", "false").lower() not in ("false", "0", "no", "off", "")
 # 报警文件（记录同一故障是否已发过邮件，避免重复刷屏）
@@ -94,6 +97,22 @@ def get_db_last_update() -> int:
         return 0
     except Exception as e:
         log(f"[error] 读取DB失败: {e}")
+        return 0
+
+
+def get_db_latest_post_ts() -> int:
+    """返回 holes 表 MAX(timestamp) 的 unix 秒时间戳。
+    与 get_db_last_update 的区别：本函数看的是"服务端帖子时间"，
+    用于判断"是否长期无新帖"。DB 不可达或表为空时返回 0。"""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        row = conn.execute("SELECT MAX(timestamp) FROM holes").fetchone()
+        conn.close()
+        if row and row[0]:
+            return int(row[0])
+        return 0
+    except Exception as e:
+        log(f"[error] 读取DB最新帖子时间戳失败: {e}")
         return 0
 
 
@@ -211,6 +230,25 @@ def build_alert_mail_body(stale_min: int, last_update: str, restart_result: bool
 """
 
 
+def build_no_new_post_mail_body(no_new_post_min: int, latest_post_ts: str, now_str: str) -> str:
+    return f"""
+<html><body style="font-family:-apple-system,Segoe UI,Roboto,'PingFang SC','Microsoft YaHei',sans-serif;line-height:1.7;color:#212529;max-width:640px;margin:24px auto;padding:0 16px;">
+<h2 style="color:#d97706;margin:0 0 16px;">⏸️ AutoTreehole 已有 {no_new_post_min} 分钟无新帖</h2>
+<p>数据库中最近一条帖子的服务端发布时间已经超过 <b>{no_new_post_min}</b> 分钟。</p>
+<table style="border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;">
+  <tr><td style="padding:8px 12px;border:1px solid #e5e7eb;background:#f3f4f6;width:160px;">最后一条帖子时间</td><td style="padding:8px 12px;border:1px solid #e5e7eb;">{latest_post_ts}</td></tr>
+  <tr><td style="padding:8px 12px;border:1px solid #e5e7eb;background:#f3f4f6;">检测时间</td><td style="padding:8px 12px;border:1px solid #e5e7eb;">{now_str}</td></tr>
+  <tr><td style="padding:8px 12px;border:1px solid #e5e7eb;background:#f3f4f6;">爬虫进程</td><td style="padding:8px 12px;border:1px solid #e5e7eb;">本邮件仅做通知，<b>未自动重启</b>爬虫（树洞半夜可能本身就没新帖）</td></tr>
+</table>
+<p style="background:#fffbeb;border-left:4px solid #f59e0b;padding:10px 14px;border-radius:4px;">
+<b>可能的正常情况：</b>深夜 / 假期 / 树洞本身冷清<br>
+<b>可能需要处理：</b>爬虫被服务端风控（表现为 token 触发 40008）→ 用浏览器登录取新 token 更新 .env 后 <code>systemctl restart treehole-crawler</code>
+</p>
+<p style="color:#86868b;font-size:12px;margin-top:24px;">AutoTreehole Monitor · {now_str}</p>
+</body></html>
+"""
+
+
 def build_recover_mail_body(stale_min_at_peak: int, recovered_after_min: int,
                             recover_time: str) -> str:
     return f"""
@@ -283,6 +321,7 @@ pm2 restart treehole-api --update-env</pre>
         log(f"[check] DB最后更新: {last_upd_str}（{stale_min} 分钟前），阈值 {STALE_THRESHOLD_SEC // 60} 分钟")
 
     is_stale = stale_min * 60 >= STALE_THRESHOLD_SEC
+    is_abnormal = is_stale  # 是否异常（DB 超时）
 
     # ========== 异常分支 ==========
     if is_stale:
@@ -321,7 +360,11 @@ pm2 restart treehole-api --update-env</pre>
                 log("[mail] 报警已发过，暂不重复")
 
         save_state(state)
-        return 1
+        # 不 return，继续执行下面的"无新帖"独立检查——
+        # 用户的反馈："无新洞你不用通知我的吗？"
+        # DB 长时间不更新时（爬虫卡死/Token 失效），最近一条服务端帖子的时间戳同样会过时，
+        # 这时候也应该发无新帖通知，不能因为爬虫已经报警了就跳过无新帖通知。
+        # return 1
 
     # ========== 正常分支 ==========
     log("[status] 正常：有新数据持续写入")
@@ -345,7 +388,46 @@ pm2 restart treehole-api --update-env</pre>
         state["last_normal"] = now_ts
 
     save_state(state)
-    return 0
+
+    # ========== 独立分支：无新帖通知（仅看服务端帖子时间，不重启爬虫）==========
+    # 与上面的"无更新+自动重启"是两条独立逻辑：
+    #   - 上面的"无更新"= 爬虫的元数据回刷都没在做（真卡死了）
+    #   - 这里的"无新帖"= 服务端就没有新帖子进来（正常深夜/假期）
+    # 区别用 MAX(timestamp) 而不是 MAX(updated_at)
+    latest_post_ts = get_db_latest_post_ts()
+    if latest_post_ts > 0:
+        no_new_post_sec = now_ts - latest_post_ts
+        no_new_post_min = no_new_post_sec // 60
+        latest_post_str = datetime.fromtimestamp(latest_post_ts).strftime("%Y-%m-%d %H:%M:%S")
+        log(f"[no-new] 最近一条帖子: {latest_post_str}（{no_new_post_min} 分钟前），阈值 {NO_NEW_POST_THRESHOLD_SEC // 60} 分钟")
+
+        if no_new_post_sec >= NO_NEW_POST_THRESHOLD_SEC:
+            # 去重：同一故障只发一次，直到又抓到新帖才重置
+            if not state.get("no_new_post_alert_sent", False):
+                mail_ok = send_email(
+                    subject=f"⏸️ AutoTreehole 已有 {no_new_post_min} 分钟无新帖",
+                    body_html=build_no_new_post_mail_body(no_new_post_min, latest_post_str, now_str),
+                )
+                state["no_new_post_alert_sent"] = True
+                state["no_new_post_alert_time"] = now_ts
+                state["no_new_post_alert_min"] = no_new_post_min
+                log(f"[no-new] 无新帖通知邮件 {'已发送' if mail_ok else '发送失败'}（{no_new_post_min} 分钟）")
+            else:
+                log(f"[no-new] 无新帖通知已发过，暂不重复（持续 {no_new_post_min} 分钟）")
+            save_state(state)
+        else:
+            # 在阈值内：若之前发过告警，表示已恢复（抓到新帖），清除状态
+            if state.get("no_new_post_alert_sent", False):
+                log("[no-new] 已恢复有新帖，清除无新帖告警状态")
+                state.pop("no_new_post_alert_sent", None)
+                state.pop("no_new_post_alert_time", None)
+                state.pop("no_new_post_alert_min", None)
+                save_state(state)
+    else:
+        log("[no-new] DB 最新帖子时间戳不可读，跳过检查")
+
+    # 退出码：异常 = 1，正常 = 0。让 systemd 能看到 failed，但本进程内所有检查都已跑完。
+    return 1 if is_abnormal else 0
 
 
 if __name__ == "__main__":
