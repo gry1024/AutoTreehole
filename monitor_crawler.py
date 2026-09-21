@@ -38,7 +38,10 @@ STALE_THRESHOLD_SEC = int(os.environ.get("MONITOR_STALE_SEC", "1800"))
 # 注意：此分支仅通知，不重启爬虫——半夜没人发树洞是正常的
 NO_NEW_POST_THRESHOLD_SEC = int(os.environ.get("MONITOR_NO_NEW_POST_SEC", "7200"))
 # 异常告警邮件推送开关：false=停止邮件推送（仍会检测异常、自动重启、写日志）
-ALERT_MAIL_ENABLED = os.environ.get("ALERT_MAIL_ENABLED", "false").lower() not in ("false", "0", "no", "off", "")
+# 注意：必须用函数读取，否则 main() 之前 .env 还没加载，模块级变量就锁死了。
+# 之前模块级常量的写法在 systemd 启动时 ALERT_MAIL_ENABLED 被锁成 false，邮件永远发不出去。
+def _alert_mail_enabled() -> bool:
+    return os.environ.get("ALERT_MAIL_ENABLED", "false").lower() not in ("false", "0", "no", "off", "")
 # 报警文件（记录同一故障是否已发过邮件，避免重复刷屏）
 STATE_FILE = Path("/var/log/treehole/monitor_state.json")
 # 监控日志目录
@@ -179,7 +182,7 @@ def restart_crawler() -> bool:
 def send_email(subject: str, body_html: str) -> bool:
     """使用阿里云 DirectMail 发送 HTML 邮件给 SITE_OWNER_EMAIL。
     当 ALERT_MAIL_ENABLED=False（当前默认）时直接跳过，不发送任何邮件。"""
-    if not ALERT_MAIL_ENABLED:
+    if not _alert_mail_enabled():
         log(f"[mail] 邮件推送已关闭，跳过: {subject}")
         return False
     mail_user = os.environ.get("MAIL_USER", "")
