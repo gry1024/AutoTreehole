@@ -2686,6 +2686,8 @@ const API_BASE = location.origin + '/api';
 
 // 北大树洞平台根地址（平台不支持直达具体帖子，仅跳转平台）
 const TREEHOLE_PORTAL = 'https://treehole.pku.edu.cn/web/';
+// 订阅面板状态：必须在脚本顶部声明，避免 switchPanel('subscribe') 早期触发 loadSubscriptions 时进入 TDZ
+let subState = { max: 3, isInvite: false, list: [] };
 
 /* ==================== 内部隐藏入口（/findus/ 与 /findme/）====================
  * 免登录只读预览：跳过登录与承诺遮罩，直接浏览首页/热帖/详情/周报。
@@ -2735,7 +2737,7 @@ try{ customConfigs = JSON.parse(localStorage.getItem('customConfigs') || '[]'); 
 
 // 统一 fetch 封装（带指数退避重试）
 async function api(path, options = {}, {retries = 3, retryDelay = 800} = {}){
-  const opts = Object.assign({headers:{'Content-Type':'application/json'}}, options);
+  const opts = Object.assign({headers:{'Content-Type':'application/json'}, credentials:'include'}, options);
   // 内部隐藏入口：所有请求附带访客密钥头（只读接口放行，写接口仍 401）
   if(GUEST_MODE) opts.headers = Object.assign({}, opts.headers, {'x-guest-entry': GUEST_ENTRY_KEY});
   if(opts.body && typeof opts.body === 'object') opts.body = JSON.stringify(opts.body);
@@ -5530,7 +5532,7 @@ function toast(msg){
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
 }
-let subState = { max: 3, isInvite: false, list: [] };
+// subState 已在脚本顶部声明，避免 TDZ
 
 async function loadSubscriptions(){
   const wrap = document.getElementById('subscribeContent');
