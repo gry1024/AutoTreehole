@@ -3027,6 +3027,16 @@ async function authLogin(){
     document.getElementById('pledgeOverlay').classList.remove('hidden');
   }catch(e){
     authSetError('login', e.message);
+    // 该账号尚未设密码（2026-08-28 改造后老用户必经路径）→ 自动切到注册面板引导重置密码
+    if(e.message && e.message.includes('尚未注册')){
+      const regEmail = document.getElementById('regEmail');
+      if(regEmail) regEmail.value = email;
+      const titleEl = document.getElementById('authTitle');
+      if(titleEl) titleEl.textContent = '请完成注册';
+      const tagEl = document.querySelector('.auth-tagline');
+      if(tagEl) tagEl.textContent = '首次登录需要先注册（仅设密码，不改邮箱）';
+      switchAuthPanel('register');
+    }
   }finally{
     btn.disabled = false; btn.textContent = '登录';
   }
