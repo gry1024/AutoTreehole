@@ -2374,7 +2374,10 @@ mark{
       </div>
       <div class="field" id="hotKeywordField" style="display:none;flex:1;min-width:200px">
         <label>关键词</label>
-        <input type="text" id="hotKeyword" class="input" placeholder="如 期末 / 保研 / 选课" maxlength="80">
+        <div style="display:flex;gap:6px;align-items:stretch">
+          <input type="text" id="hotKeyword" class="input" placeholder="如 期末 / 保研 / 选课" maxlength="80" style="flex:1">
+          <button id="hotKeywordGo" class="btn" type="button" style="white-space:nowrap">搜索</button>
+        </div>
       </div>
       <div class="field" id="hotSortField">
         <label>排序</label>
@@ -4347,6 +4350,8 @@ document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(b =>
 
 // 关键词输入回车：第 1 页
 document.getElementById('hotKeyword').addEventListener('keydown', e => { if(e.key==='Enter') { hotPage = 1; loadHot(false); } });
+// 关键词搜索按钮（手机端无回车键，必须有显式按钮）
+document.getElementById('hotKeywordGo').addEventListener('click', () => { hotPage = 1; loadHot(false); });
 
 /* ==================== AI 报告：加载 Providers ==================== */
 async function loadProviders(){
