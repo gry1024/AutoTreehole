@@ -149,7 +149,9 @@ def check_pku_token() -> tuple[bool, str]:
         )
         with urllib.request.urlopen(req, timeout=10) as r:
             status = r.getcode()
-            body = r.read(500).decode("utf-8", errors="ignore").strip()
+            # 树洞 API 单页 5 条帖子 body ≈ 2KB，必须读到完整 body 才能解析 JSON
+            # 之前只读 500 字节导致 JSON 被截断、解析失败 → 误判为 token 失效
+            body = r.read(8192).decode("utf-8", errors="ignore").strip()
             # 解析 JSON 看真实 code（不能只看 HTTP 200）
             try:
                 j = json.loads(body)
