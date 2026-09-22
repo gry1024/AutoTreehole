@@ -2368,11 +2368,11 @@ mark{
       </div>
     </div>
     <div class="toolbar">
-      <div class="mode-switch" id="hotModeSwitch" style="width:100%;margin-bottom:4px">
+      <div class="mode-switch" id="hotModeSwitch" style="margin-bottom:4px">
         <button class="active" data-mode="hot">默认筛选</button>
         <button data-mode="keyword">关键词匹配</button>
       </div>
-      <div class="field" id="hotKeywordField" style="display:none;flex:1;min-width:200px">
+      <div class="field" id="hotKeywordField" style="display:none;flex:1;min-width:220px">
         <label>关键词</label>
         <div style="display:flex;gap:6px;align-items:stretch">
           <input type="text" id="hotKeyword" class="input" placeholder="如 期末 / 保研 / 选课" maxlength="80" style="flex:1">
@@ -4186,38 +4186,31 @@ function skeletonList(n=4){
 /* ==================== 热帖（含关键词搜索） ==================== */
 let hotMode = 'hot'; // 'hot' = 默认筛选, 'keyword' = 关键词匹配
 let hotSort = 'like'; // 'like' = 收藏量降序, 'time' = 发布时间最近
+let hotPage = 1;
+const HOT_PAGE_SIZE = 50;        // 每页条数
+const HOT_DAYS = 7;              // 默认最近 7 天（固定，用户不再选择）
 
+// 模式切换（默认筛选 / 关键词匹配）：重置到第 1 页，自动加载
 document.getElementById('hotModeSwitch').querySelectorAll('button').forEach(b => {
   b.addEventListener('click', () => {
     hotMode = b.dataset.mode;
     document.getElementById('hotModeSwitch').querySelectorAll('button').forEach(x => x.classList.toggle('active', x===b));
     document.getElementById('hotKeywordField').style.display = hotMode==='keyword' ? 'flex' : 'none';
+    hotPage = 1;
+    loadHot(false);
   });
 });
 
-// 排序切换按钮：点击立即重新加载（silent=true 跳过 loading flash）
+// 排序切换：同一项不重载，切换则立即 silent 重载（不闪 skeleton）
 document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(b => {
   b.addEventListener('click', () => {
-    if (hotSort === b.dataset.sort) return; // 同一项重复点击不重载
+    if (hotSort === b.dataset.sort) return;
     hotSort = b.dataset.sort;
     document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(x => x.classList.toggle('active', x===b));
-    // 在已有数据基础上立即拉取新排序（silent=不闪 skeleton/flash，避免视觉跳动）
+    hotPage = 1;
     loadHot(true);
   });
 });
-
-// 天数/数量输入框：失焦或回车时自动重新加载
-['hotDays', 'hotLimit'].forEach(id => {
-  const el = document.getElementById(id);
-  el.addEventListener('change', () => loadHot(true));     // 失焦/数值变更
-  el.addEventListener('blur',   () => loadHot(true));     // 兜底：某些浏览器 change 不触发
-  el.addEventListener('keydown', e => { if (e.key === 'Enter') { el.blur(); } });
-});
-
-// 热帖分页状态
-let hotPage = 1;
-const HOT_PAGE_SIZE = 50;        // 每页条数
-const HOT_DAYS = 7;              // 默认最近 7 天（固定，用户不再选择）
 
 async function loadHot(silent){
   const box = document.getElementById('hotList');
@@ -4325,28 +4318,6 @@ function renderHotPager({ page, total, hasMore, page_size: ps }) {
 
   pager.style.display = 'flex';
 }
-
-// 默认筛选/关键词匹配切换：重置到第 1 页
-document.getElementById('hotModeSwitch').querySelectorAll('button').forEach(b => {
-  b.addEventListener('click', () => {
-    hotMode = b.dataset.mode;
-    document.getElementById('hotModeSwitch').querySelectorAll('button').forEach(x => x.classList.toggle('active', x===b));
-    document.getElementById('hotKeywordField').style.display = hotMode==='keyword' ? 'flex' : 'none';
-    hotPage = 1;
-    loadHot(false);
-  });
-});
-
-// 排序切换按钮：点击立即重新加载，重置到第 1 页
-document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(b => {
-  b.addEventListener('click', () => {
-    if (hotSort === b.dataset.sort) return;
-    hotSort = b.dataset.sort;
-    document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(x => x.classList.toggle('active', x===b));
-    hotPage = 1;
-    loadHot(true);
-  });
-});
 
 // 关键词输入回车：第 1 页
 document.getElementById('hotKeyword').addEventListener('keydown', e => { if(e.key==='Enter') { hotPage = 1; loadHot(false); } });
