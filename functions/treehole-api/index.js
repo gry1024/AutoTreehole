@@ -429,6 +429,53 @@ function getClientIp(req) {
   return raw.replace(/^::ffff:/, "");
 }
 
+// 判断当前请求是否是 HTTPS：优先信任 nginx 设置的 X-Forwarded-Proto
+//（nginx 反代时通过 `proxy_set_header X-Forwarded-Proto $scheme` 注入真实协议）
+function isHttpsReq(req) {
+  const proto = (req.headers["x-forwarded-proto"] || "").toLowerCase();
+  if (proto === "https") return true;
+  if (proto === "http") return false;
+  // 后端被直接访问（绕过 nginx）的兜底：用 socket 判断
+  return (req.socket && req.socket.encrypted) === true;
+}
+
+// 生成 treehole_token 的 Set-Cookie 头。
+// 关键修复：Secure 标志只在 HTTPS 时加，避免 HTTP 环境下浏览器拒绝存储 → 导致登录状态不持久。
+// 同时输出"双 cookie"策略：
+//   1) HttpOnly + Secure（如是 HTTPS）+ SameSite=Lax —— 真正的鉴权凭据，前端 JS 读不到，防 XSS 盗号
+//   2) 非 HttpOnly（JS 可读）的同名 cookie —— 兜底标识，前端 checkAuth 通过它判断"是否曾经登录过"
+function buildAuthCookie(token, req) {
+  const secureFlag = isHttpsReq(req) ? "; Secure" : "";
+  const maxAge = `; Max-Age=${TOKEN_MAX_AGE}`;
+  const base = `Path=/; SameSite=Lax${secureFlag}${maxAge}`;
+  if (!token) {
+    // 清除：两个一起清
+    return [
+      `treehole_token=; HttpOnly${base}`,
+      `treehole_token_visible=; ${base}`
+    ];
+  }
+  return [
+    // 1) 真正鉴权 cookie（HttpOnly + Secure）
+    `treehole_token=${token}; HttpOnly${base}`,
+    // 2) 兜底标识（JS 可读，用于让前端能立刻感知"已登录"，并兼容某些浏览器/代理吃掉 HttpOnly cookie 的场景）
+    //    注意：这个值只是"已登录"的标记，不含 token 本身，无法伪造身份。
+    `treehole_token_visible=1${base}`
+  ];
+}
+
+function setAuthCookies(res, token, req) {
+  for (const c of buildAuthCookie(token, req)) {
+    res.appendHeader("Set-Cookie", c);
+  }
+}
+
+function clearAuthCookies(res, req) {
+  for (const c of buildAuthCookie(null, req)) {
+    res.appendHeader("Set-Cookie", c);
+  }
+}
+
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
@@ -1386,6 +1433,9 @@ function handleWeeklyReportUnsubscribe(req) {
 
 async function sendWeeklyReportToSubscribers(report) {
   if (!db) return;
+  // 周报推送已停用：周报照常生成入库，但不再给任何订阅者发送邮件
+  console.log("[weekly] 周报推送已停用，跳过邮件发送（报告已生成，可在「AI 报告」页查看）");
+  return;
   try {
     const subs = queryAll("SELECT user_email, notify_email FROM weekly_report_subscriptions");
     if (!subs.length) {
@@ -3736,8 +3786,8 @@ const server = http.createServer(async (req, res) => {
       await ensureDb();
       try {
         const result = handleAuthVerify(body, ip);
-        // 设置 HttpOnly Cookie
-        res.setHeader("Set-Cookie", `treehole_token=${result.token}; HttpOnly; Secure; Path=/; Max-Age=${TOKEN_MAX_AGE}; SameSite=Lax`);
+        // 设置 HttpOnly Cookie（动态 Secure + 兜底可见 cookie）
+        setAuthCookies(res, result.token, req);
         sendJson(res, 200, result);
       } catch (e) { sendError(res, 400, e.message); }
       return;
@@ -3757,8 +3807,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (route === "auth/logout") {
       if (req.method !== "POST") { sendError(res, 405, "Method Not Allowed"); return; }
-      // 清除 HttpOnly Cookie，使前端令牌立即失效
-      res.setHeader("Set-Cookie", "treehole_token=; HttpOnly; Secure; Path=/; Max-Age=0; SameSite=Lax");
+      // 清除 HttpOnly Cookie（+ 兜底可见 cookie），使前端令牌立即失效
+      clearAuthCookies(res, req);
       sendJson(res, 200, { success: true });
       return;
     }
@@ -3775,7 +3825,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const result = handleAuthLogin(body, req);
         if (result.token) {
-          res.setHeader("Set-Cookie", `treehole_token=${result.token}; HttpOnly; Secure; Path=/; Max-Age=${TOKEN_MAX_AGE}; SameSite=Lax`);
+          setAuthCookies(res, result.token, req);
         }
         sendJson(res, 200, result);
       } catch (e) {
@@ -3793,7 +3843,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const result = handleAuthRegister(body, ip);
         // 注册成功自动登录
-        res.setHeader("Set-Cookie", `treehole_token=${result.token}; HttpOnly; Secure; Path=/; Max-Age=${TOKEN_MAX_AGE}; SameSite=Lax`);
+        setAuthCookies(res, result.token, req);
         sendJson(res, 200, result);
       } catch (e) {
         // 邀请码错误不抛 4xx 误导，统一 400
@@ -3810,7 +3860,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const result = handleAuthSetPassword(body, ip);
         if (result.token) {
-          res.setHeader("Set-Cookie", `treehole_token=${result.token}; HttpOnly; Secure; Path=/; Max-Age=${TOKEN_MAX_AGE}; SameSite=Lax`);
+          setAuthCookies(res, result.token, req);
         }
         sendJson(res, 200, result);
       } catch (e) { sendError(res, 400, e.message); }
