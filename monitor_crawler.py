@@ -123,12 +123,18 @@ def check_pku_token() -> tuple[bool, str]:
     """探测树洞 API 是否能正常访问。
     关键：PKU 树洞 API 接受 Authorization: Bearer <token> 而非 Cookie。
     之前用 Cookie 一直误报 401，这次改用 Bearer + 真实 UA。
+
+    ⚠️ 服务端的"软拒绝"陷阱：HTTP 状态码 200，但响应 body 的 JSON 里有
+    {"code":40008,"message":"请输入北京大学App手机令牌","success":false}
+    —— 表示 token 已失效但服务端不愿明确返回 4xx。如果只看 HTTP 200 就会误报 OK。
+    必须解析 JSON 并检查 code==20000 + success==true 才算真正可用。
     """
     pku_token = os.environ.get("PKU_TOKEN", "")
     pku_uuid = os.environ.get("PKU_UUID", "")
     if not pku_token or not pku_uuid:
         return False, "PKU_TOKEN / PKU_UUID 未配置"
     try:
+        import json
         import urllib.request
         req = urllib.request.Request(
             "https://treehole.pku.edu.cn/api/pku_hole?page=1&limit=5",
@@ -143,12 +149,27 @@ def check_pku_token() -> tuple[bool, str]:
         )
         with urllib.request.urlopen(req, timeout=10) as r:
             status = r.getcode()
-            body = r.read(500).decode("utf-8", errors="ignore")
-            if status == 200 and body.strip().startswith("{"):
-                return True, "OK"
-            return False, f"HTTP {status}: {body[:120]}"
+            body = r.read(500).decode("utf-8", errors="ignore").strip()
+            # 解析 JSON 看真实 code（不能只看 HTTP 200）
+            try:
+                j = json.loads(body)
+                code = j.get("code")
+                success = j.get("success", True)
+                msg = j.get("message", "")
+                if code == 20000 and success:
+                    return True, "OK"
+                return False, f"API 拒绝: code={code} msg={msg[:120]}"
+            except (json.JSONDecodeError, ValueError):
+                # 非 JSON 响应（HTML/空 body），按 HTTP 状态判断
+                if 200 <= status < 300:
+                    return False, f"非 JSON 响应: HTTP {status}, body[:120]={body[:120]}"
+                return False, f"HTTP {status}: {body[:120]}"
     except urllib.error.HTTPError as e:
-        return False, f"HTTP {e.code}: {e.reason}"
+        try:
+            err_body = e.read(200).decode("utf-8", errors="ignore")
+        except Exception:
+            err_body = ""
+        return False, f"HTTP {e.code}: {err_body[:120]}"
     except Exception as e:
         return False, f"网络异常: {type(e).__name__}: {e}"
 
