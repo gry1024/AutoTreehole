@@ -794,10 +794,15 @@ function queryOne(sqlStr, params = []) {
 function queryStats() {
   const holes = queryOne("SELECT COUNT(*) as c FROM holes").c;
   const comments = queryOne("SELECT COUNT(*) as c FROM comments").c;
-  const tr = queryOne("SELECT MIN(timestamp) as min, MAX(timestamp) as max FROM holes");
+  // 一次查询同时拿到 pid / timestamp / likes，节省 DB round-trip
+  const tr = queryOne("SELECT MIN(timestamp) as min, MAX(timestamp) as max, MAX(pid) as latest_pid FROM holes");
   const avg = queryOne("SELECT AVG(likenum) as l, AVG(reply) as r FROM holes");
   const since = Math.floor(Date.now() / 1000) - 7 * 86400;
   const week = queryOne("SELECT COUNT(*) as c FROM holes WHERE timestamp >= ?", [since]).c;
+  // 最新一条洞的发布时间 + 收藏数（实时显示用，cache 1 分钟）
+  const latestRow = tr.latest_pid
+    ? queryOne("SELECT pid, timestamp, likenum FROM holes WHERE pid = ?", [tr.latest_pid])
+    : null;
   // 话题分布（近 7 天各分类帖子数 + 占比）
   const catRows = queryAll(
     "SELECT COALESCE(category,'其他') as category, COUNT(*) as count FROM holes WHERE timestamp >= ? GROUP BY category ORDER BY count DESC",
@@ -809,7 +814,15 @@ function queryStats() {
     count: r.count,
     percent: total7d > 0 ? Math.round(r.count / total7d * 1000) / 10 : 0
   }));
-  return { holes, comments, week, avg_like: avg.l || 0, avg_reply: avg.r || 0, min_ts: tr.min, max_ts: tr.max, categories, total_7d: total7d };
+  return {
+    holes, comments, week,
+    avg_like: avg.l || 0, avg_reply: avg.r || 0,
+    min_ts: tr.min, max_ts: tr.max,
+    latest_pid: tr.latest_pid,
+    latest_ts: latestRow ? latestRow.timestamp : null,
+    latest_like: latestRow ? latestRow.likenum : null,
+    categories, total_7d: total7d
+  };
 }
 
 // sort: 'like' = 收藏量降序（默认），'time' = 发布时间降序（最新发布优先）

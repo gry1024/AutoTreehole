@@ -2300,7 +2300,7 @@ mark{
   <section class="panel active" id="panel-overview">
     <div class="section-head">
       <div>
-        <div class="section-title">数据概览 <span class="section-title-sub" id="statsNote">数据跨度：—</span></div>
+        <div class="section-title">数据概览 <span class="section-title-sub" id="statsNote">数据跨度：—</span> <span class="section-title-sub" id="latestHoleChip" style="margin-left:8px;color:var(--brand);font-weight:500">最新洞：—</span></div>
       </div>
       <div class="os-refresh">
         <span class="live-dot"></span>
@@ -3806,6 +3806,22 @@ async function loadStats(){
     }else{
       document.getElementById('statsNote').textContent = '数据跨度：暂无数据';
     }
+    // 最新洞（实时显示：洞号 + 发布时间 + 距离现在多久）
+    const latestChip = document.getElementById('latestHoleChip');
+    if (latestChip) {
+      if (s.latest_pid && s.latest_ts) {
+        const ago = Math.max(0, Math.floor(Date.now() / 1000) - s.latest_ts);
+        const agoTxt = ago < 60 ? `${ago}秒前`
+          : ago < 3600 ? `${Math.floor(ago / 60)}分钟前`
+          : ago < 86400 ? `${Math.floor(ago / 3600)}小时前`
+          : `${Math.floor(ago / 86400)}天前`;
+        const tsTxt = new Date(s.latest_ts * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+        latestChip.innerHTML = `最新洞：<a href="javascript:void(0)" onclick="showPostByPid(${s.latest_pid})" style="color:inherit;text-decoration:underline;font-weight:600">#${s.latest_pid}</a> · ${tsTxt} (${agoTxt})`;
+        latestChip.title = `点击查看 #${s.latest_pid} · 收藏 ${s.latest_like ?? '?'} · 入库时间 ${tsTxt}`;
+      } else {
+        latestChip.textContent = '最新洞：—';
+      }
+    }
     document.getElementById('lastRefreshTime').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
   }catch(e){
     // 访客模式下的静默错误（401/429）不弹提示、不覆盖已有内容
@@ -5073,6 +5089,14 @@ async function callLlmDirect(url, apiKey, model, fmt, system, user){
 document.getElementById('genReport').addEventListener('click', genReport);
 
 /* ==================== 帖子详情 ==================== */
+// 跳转到指定 pid 的详情页（供"最新洞"chip 等用）
+function showPostByPid(pid) {
+  switchPanel('detail');
+  const el = document.getElementById('detailPid');
+  if (el) el.value = String(pid);
+  loadDetail(pid);
+}
+
 async function loadDetail(pidOverride){
   let pid = pidOverride || document.getElementById('detailPid').value.trim();
   if(!/^\d+$/.test(pid)){ flash('error', 'PID 无效：请输入纯数字的帖子编号'); return; }
