@@ -1635,6 +1635,9 @@ mark{
   .toolbar{flex-direction:column;align-items:stretch;gap:12px}
   .toolbar .input,.toolbar select.input{width:100%}
   .btn{width:100%}
+  /* 行内并排按钮恢复自适应宽度：搜索按钮/分页器/订阅/弹窗与配置按钮组
+     （否则 width:100% 会让它们与同行的输入框或其他按钮互相挤压） */
+  .field .btn,.pager .btn,.weekly-subscribe-btn,.mcp-modal-actions .btn,.config-form-actions .btn{width:auto}
   .stats-grid{grid-template-columns:1fr 1fr}
   .stat-card{padding:14px 12px;border-right:1px solid var(--divider-subtle);border-bottom:1px solid var(--divider-subtle)}
   .stat-card:nth-child(2n){border-right:none}
@@ -4242,13 +4245,11 @@ async function loadHot(silent){
       const keyword = document.getElementById('hotKeyword').value.trim();
       if(!keyword){ if(!silent) flash('error', '请输入关键词'); return; }
       if(keyword.length > 80){ if(!silent) flash('error', '关键词最多 80 个字符'); return; }
-      // 关键词搜索：仍走 /search，按分页参数（每页 50）
-      const data = await api(`/search?keyword=${encodeURIComponent(keyword)}&page=${hotPage}&page_size=${HOT_PAGE_SIZE}&days=${HOT_DAYS}`);
+      // 关键词搜索：走 /search（后端支持 page/page_size/sort 分页，返回 total）
+      const data = await api(`/search?keyword=${encodeURIComponent(keyword)}&page=${hotPage}&page_size=${HOT_PAGE_SIZE}&days=${HOT_DAYS}&sort=${hotSort}`);
       renderPostList(data.posts || [], box, keyword);
-      // /search 没有 total 时，>0 条就显示"加载更多"
-      const hasMore = (data.posts || []).length === HOT_PAGE_SIZE;
-      renderHotPager({ page: hotPage, total: null, hasMore });
-      if(!silent) flash('success', `搜索完成：第 ${hotPage} 页 "${keyword}"`);
+      renderHotPager(data); // total 已知 → 渲染页码分页器
+      if(!silent) flash('success', `搜索完成：共 ${data.total || 0} 条 · 第 ${hotPage} 页 "${keyword}"`);
     } else {
       const data = await api(`/hot?days=${HOT_DAYS}&page=${hotPage}&page_size=${HOT_PAGE_SIZE}&sort=${hotSort}`);
       renderPostList(data.posts || [], box, null);
@@ -4262,8 +4263,8 @@ async function loadHot(silent){
 }
 
 /** 渲染分页器：
- *  - total 已知（/hot 返回）：显示"共 N 条 · 第 X/Y 页 + 前后页码按钮"
- *  - total 未知（/search）：>50 条时显示"加载更多"按钮，否则不显示
+ *  - total 已知（/hot 与 /search 均返回）：显示"共 N 条 · 第 X/Y 页 + 前后页码按钮"
+ *  - total 未知（兼容旧接口返回）：>50 条时显示"加载更多"按钮，否则不显示
  *  - 仅一页时不显示分页器 */
 function renderHotPager({ page, total, hasMore, page_size: ps }) {
   const pager = document.getElementById('hotPager');

@@ -843,18 +843,20 @@ function queryHot(days, limit, minLike, sort, offset = 0) {
   );
 }
 
-function querySearch(keyword, limit, days) {
+// sort: 'like' = 收藏量降序（默认）, 'time' = 发布时间最近；offset: 分页偏移
+function querySearch(keyword, limit, days, sort, offset = 0) {
   const like = `%${keyword}%`;
+  const orderBy = sort === "time" ? "timestamp DESC, pid DESC" : "likenum DESC, pid DESC"; // 白名单取值，防注入
   if (days) {
     const since = Math.floor(Date.now() / 1000) - days * 86400;
     return queryAll(
-      "SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE text LIKE ? AND timestamp >= ? ORDER BY likenum DESC, pid DESC LIMIT ?",
-      [like, since, limit]
+      `SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE text LIKE ? AND timestamp >= ? ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+      [like, since, limit, offset]
     );
   }
   return queryAll(
-    "SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE text LIKE ? ORDER BY likenum DESC, pid DESC LIMIT ?",
-    [like, limit]
+    `SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE text LIKE ? ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+    [like, limit, offset]
   );
 }
 
@@ -1153,9 +1155,24 @@ function handleSearch(query) {
   const keyword = (query.keyword || "").trim();
   if (!keyword) throw new Error("关键词不能为空");
   if (keyword.length > MAX_KEYWORD_LEN) throw new Error(`关键词过长（最多 ${MAX_KEYWORD_LEN} 字符）`);
-  const limit = validateInt(query.limit, 1, MAX_LIMIT, 20);
+  // 分页：优先读 page/page_size（新前端协议），兼容旧的 limit 参数
+  const limit = validateInt(query.page_size || query.limit, 1, MAX_LIMIT, 50);
+  const page = validateInt(query.page, 1, 999_999, 1);
+  const offset = (page - 1) * limit;
+  const sort = query.sort === "time" ? "time" : "like";
   const days = query.days ? validateInt(query.days, 1, MAX_DAYS, null) : null;
-  return { posts: querySearch(keyword, limit, days) };
+  // 与列表同条件的总数（供前端渲染页码分页器）
+  const like = `%${keyword}%`;
+  let total = 0;
+  if (days) {
+    const since = Math.floor(Date.now() / 1000) - days * 86400;
+    const row = queryOne("SELECT COUNT(*) as c FROM holes WHERE text LIKE ? AND timestamp >= ?", [like, since]);
+    total = row ? row.c : 0;
+  } else {
+    const row = queryOne("SELECT COUNT(*) as c FROM holes WHERE text LIKE ?", [like]);
+    total = row ? row.c : 0;
+  }
+  return { posts: querySearch(keyword, limit, days, sort, offset), page, page_size: limit, total };
 }
 
 function handleShow(query) {
