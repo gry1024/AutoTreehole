@@ -2759,8 +2759,16 @@ async function api(path, options = {}, {retries = 3, retryDelay = 800} = {}){
         // 访客模式（/findus/）下 401 是预期行为（写接口需登录），直接抛错、绝不刷新页面，
         // 否则会陷入"401 → reload → 再 401"的死循环，并打爆限流
         if(resp.status === 401 && !path.startsWith('/auth/') && !GUEST_MODE){
-          if(!window.__authReloading){ window.__authReloading = true; location.reload(); }
-          throw new Error('登录已失效，正在刷新…');
+          // 防止 401→reload→401 死循环打爆限流：30 秒内最多自动刷新一次
+          // （window 标记在刷新后即丢失，必须用 sessionStorage 才能跨刷新生效）
+          const last = Number(sessionStorage.getItem('authReloadAt') || 0);
+          if(Date.now() - last > 30000){
+            sessionStorage.setItem('authReloadAt', String(Date.now()));
+            location.reload();
+          }
+          const err401 = new Error('登录状态已失效，请重新登录');
+          err401.noRetry = true; // 401 重试没有意义，只会成倍放大请求量
+          throw err401;
         }
         const msg = (data && (data.error || data.message)) || ('HTTP ' + resp.status);
         const err = new Error(msg);

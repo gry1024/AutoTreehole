@@ -446,21 +446,24 @@ function isHttpsReq(req) {
 //   2) 非 HttpOnly（JS 可读）的同名 cookie —— 兜底标识，前端 checkAuth 通过它判断"是否曾经登录过"
 function buildAuthCookie(token, req) {
   const secureFlag = isHttpsReq(req) ? "; Secure" : "";
-  const maxAge = `; Max-Age=${TOKEN_MAX_AGE}`;
-  const base = `Path=/; SameSite=Lax${secureFlag}${maxAge}`;
+  // 清除时用 Max-Age=0 真正删除；下发时用 30 天
+  const maxAge = `; Max-Age=${token ? TOKEN_MAX_AGE : 0}`;
+  // 注意：每个属性必须用 "; " 分隔，否则会拼成 "HttpOnlyPath=/"，Path 失效后浏览器
+  // 会把作用域默认成请求路径（如 /api/auth/），导致其他接口一律收不到 cookie → 401
+  const attrs = `Path=/; SameSite=Lax${secureFlag}${maxAge}`;
   if (!token) {
     // 清除：两个一起清
     return [
-      `treehole_token=; HttpOnly${base}`,
-      `treehole_token_visible=; ${base}`
+      `treehole_token=; HttpOnly; ${attrs}`,
+      `treehole_token_visible=; ${attrs}`
     ];
   }
   return [
     // 1) 真正鉴权 cookie（HttpOnly + Secure）
-    `treehole_token=${token}; HttpOnly${base}`,
+    `treehole_token=${token}; HttpOnly; ${attrs}`,
     // 2) 兜底标识（JS 可读，用于让前端能立刻感知"已登录"，并兼容某些浏览器/代理吃掉 HttpOnly cookie 的场景）
     //    注意：这个值只是"已登录"的标记，不含 token 本身，无法伪造身份。
-    `treehole_token_visible=1${base}`
+    `treehole_token_visible=1; ${attrs}`
   ];
 }
 
@@ -468,6 +471,11 @@ function setAuthCookies(res, token, req) {
   for (const c of buildAuthCookie(token, req)) {
     res.appendHeader("Set-Cookie", c);
   }
+  // 清理旧 bug 遗留的 /api/auth 作用域 cookie（曾被浏览器按请求路径默认），
+  // 否则它会在 /api/auth/* 请求里与新 cookie 同时出现并优先生效
+  const secureFlag = isHttpsReq(req) ? "; Secure" : "";
+  res.appendHeader("Set-Cookie", `treehole_token=; Max-Age=0; Path=/api/auth; SameSite=Lax${secureFlag}`);
+  res.appendHeader("Set-Cookie", `treehole_token_visible=; Max-Age=0; Path=/api/auth; SameSite=Lax${secureFlag}`);
 }
 
 function clearAuthCookies(res, req) {
