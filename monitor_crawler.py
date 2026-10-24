@@ -44,8 +44,6 @@ ALERT_COOLDOWN_SEC = int(os.environ.get("MONITOR_ALERT_COOLDOWN_SEC", "21600"))
 TOKEN_ALERT_COOLDOWN_SEC = int(os.environ.get("MONITOR_TOKEN_ALERT_COOLDOWN_SEC", "43200"))
 # 自动重启冷却（默认 1 小时，避免每轮检测都重启爬虫）
 RESTART_COOLDOWN_SEC = int(os.environ.get("MONITOR_RESTART_COOLDOWN_SEC", "3600"))
-# 每日邮件硬上限（超过则只写日志不发信，兜底防止任何逻辑失控导致刷屏）
-MAX_MAILS_PER_DAY = int(os.environ.get("MONITOR_MAX_MAILS_PER_DAY", "6"))
 # 异常告警邮件推送开关：false=停止邮件推送（仍会检测异常、自动重启、写日志）
 # 注意：必须用函数读取，否则 main() 之前 .env 还没加载，模块级变量就锁死了。
 # 之前模块级常量的写法在 systemd 启动时 ALERT_MAIL_ENABLED 被锁成 false，邮件永远发不出去。
@@ -258,23 +256,6 @@ def crawler_is_active() -> bool:
         return False
 
 
-def send_mail_limited(state: dict, subject: str, body_html: str) -> bool:
-    """带每日上限的邮件发送，防止任何逻辑失控造成刷屏。"""
-    today = datetime.now().strftime("%Y-%m-%d")
-    if state.get("mail_date") != today:
-        state["mail_date"] = today
-        state["mail_count"] = 0
-    if state.get("mail_count", 0) >= MAX_MAILS_PER_DAY:
-        log(f"[mail] 已达每日上限 {MAX_MAILS_PER_DAY} 封，跳过: {subject}")
-        save_state(state)
-        return False
-    ok = send_email(subject, body_html)
-    if ok:
-        state["mail_count"] = state.get("mail_count", 0) + 1
-    save_state(state)
-    return ok
-
-
 def build_alert_mail_body(stale_min: int, last_update: str, restart_result: bool,
                           now_str: str) -> str:
     return f"""
@@ -363,7 +344,7 @@ pm2 restart treehole-api --update-env</pre>
         # 去重：同一故障 12 小时只发一次（避免邮件刷屏）
         last_token_alert = state.get("last_token_alert", 0)
         if now_ts - last_token_alert >= TOKEN_ALERT_COOLDOWN_SEC:
-            send_mail_limited(state, subject, body)
+            send_email(subject, body)
             state["last_token_alert"] = now_ts
             state["token_alert_detail"] = token_detail
             save_state(state)
@@ -415,8 +396,7 @@ pm2 restart treehole-api --update-env</pre>
         # 报警邮件：同类告警 ALERT_COOLDOWN_SEC 内只发一封
         last_alert = state.get("alert_time", 0)
         if now_ts - last_alert >= ALERT_COOLDOWN_SEC:
-            mail_ok = send_mail_limited(
-                state,
+            mail_ok = send_email(
                 subject=f"⚠️ AutoTreehole 爬虫异常：{reason}",
                 body_html=build_alert_mail_body(stale_min, last_upd_str, restart_ok, now_str),
             )
@@ -438,13 +418,12 @@ pm2 restart treehole-api --update-env</pre>
             peak = state.get("peak_stale_min", 0)
             alert_time = state.get("alert_time", now_ts)
             recover_min = (now_ts - alert_time) // 60
-            mail_ok = send_mail_limited(
-                state,
+            mail_ok = send_email(
                 subject="✅ AutoTreehole 爬虫已恢复正常",
                 body_html=build_recover_mail_body(peak, recover_min, now_str),
             )
             log(f"[recover] 发送恢复邮件: {'OK' if mail_ok else 'FAIL/已跳过'}")
-            # 只清报警标记，保留 no_new_post 标记、重启冷却与当日发信计数
+            # 只清报警标记，保留 no_new_post 标记与重启冷却
             # （旧代码把整个 state 重置成 {last_check,last_normal}，导致去重标记被清空 →
             #   5 分钟后又重新报警，一天刷出 267 轮报警+恢复，共 799 封邮件）
             for k in ("alert_sent", "alert_time", "alert_stale_min", "peak_stale_min"):
@@ -469,8 +448,7 @@ pm2 restart treehole-api --update-env</pre>
         if no_new_post_sec >= NO_NEW_POST_THRESHOLD_SEC:
             # 去重：同一故障只发一次，直到又抓到新帖才重置
             if not state.get("no_new_post_alert_sent", False):
-                mail_ok = send_mail_limited(
-                    state,
+                mail_ok = send_email(
                     subject=f"⏸️ AutoTreehole 已有 {no_new_post_min} 分钟无新帖",
                     body_html=build_no_new_post_mail_body(no_new_post_min, latest_post_str, now_str),
                 )
