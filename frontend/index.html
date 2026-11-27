@@ -7,11 +7,12 @@
 <!-- 思源宋体 -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@200;300;400;500;600;700;900&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@200;300;400;500;600;700;900&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <!-- Markdown 渲染 + XSS 防护 -->
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+<script defer src="/assets/vendor/marked.min.js"></script>
+<script defer src="/assets/vendor/purify.min.js"></script>
 <style>
+.comment { content-visibility: auto; contain-intrinsic-size: auto 72px; }
 /* ==================== 设计令牌 · Apple 极简 ==================== */
 :root{
   /* 背景：极淡冷灰，营造硬件纸质感 */
@@ -119,6 +120,9 @@ input,select,textarea{font-family:var(--font-sans);color:inherit}
   margin-left:8px;border-radius:var(--radius-sm)}
 .font-settings-btn:hover{color:var(--fg)}
 /* ==================== 用户头像 ==================== */
+.header-login-btn{background:none;border:1px solid var(--accent);color:var(--accent);border-radius:999px;
+  padding:3px 14px;font-size:0.8rem;font-family:var(--font-sans);cursor:pointer;margin-left:12px;white-space:nowrap;}
+.header-login-btn:hover{background:var(--accent);color:#fff;}
 .header-user{position:relative;margin-left:8px;display:inline-block}
 .avatar-btn{background:none;border:2px solid transparent;cursor:pointer;padding:0;width:36px;height:36px;
   border-radius:50%;overflow:hidden;transition:border-color .2s,transform .2s;display:inline-flex;
@@ -2245,6 +2249,9 @@ mark{
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       </button>
 
+      <!-- 登录入口（浏览模式显示；读类全开放后未登录可正常浏览） -->
+      <button class="header-login-btn hidden" id="loginEntryBtn" type="button">登录</button>
+
       <!-- 用户头像（已登录时显示） -->
       <div class="header-user hidden" id="headerUser">
         <button class="avatar-btn" id="avatarBtn" aria-label="账户菜单" aria-haspopup="true">
@@ -2543,62 +2550,27 @@ mark{
     <div class="mcp-wrap">
       <div class="mcp-hero">
         <h1 class="mcp-title">让 AI 帮你刷树洞</h1>
-        <p class="mcp-sub">3 步搞定：生成 Token → 复制给 AI → 开始用自然语言查树洞。</p>
+        <p class="mcp-sub">全开放，无需注册、无需 Token：把下面的 MCP 地址填进你的 AI 客户端，就能用自然语言查树洞。</p>
       </div>
 
       <div class="mcp-section">
-        <h3 class="mcp-h">第一步 · 生成 Token</h3>
-        <p class="mcp-p">Token 是你的 AI 访问树洞的钥匙。每个账号最多 3 个，有效期 180 天。生成后请立即复制——明文只显示一次，丢了只能撤销重建。</p>
-        <div id="mcpTokenArea">
-          <div id="mcpTokenForbid" class="mcp-forbid" style="display:none">此功能仅校园邮箱用户可用。邀请码用户如需使用，请用校园邮箱注册。</div>
-          <div id="mcpTokenPanel">
-            <div class="mcp-token-create">
-              <input type="text" id="mcpTokenLabel" class="input" style="max-width:240px" placeholder="给 Token 起个名字，如：我的Claude" maxlength="20">
-              <button class="btn btn-primary" id="mcpTokenCreateBtn">新建 Token</button>
-            </div>
-            <table class="mcp-table" id="mcpTokenTable" style="margin-top:20px">
-              <thead><tr><th>标签</th><th>创建时间</th><th>最近使用</th><th>调用次数</th><th>有效期</th><th>操作</th></tr></thead>
-              <tbody id="mcpTokenBody"></tbody>
-            </table>
-          </div>
+        <h3 class="mcp-h">第一步 · 复制 MCP 地址</h3>
+        <p class="mcp-p">任何支持 MCP（Streamable HTTP）的客户端都能直接接入，不需要 Token，也不需要注册账号。</p>
+        <div class="mcp-config-block" style="display:block;margin-top:16px">
+          <pre id="mcpUrlText"></pre>
+          <button class="btn" id="mcpUrlCopy">复制地址</button>
         </div>
       </div>
 
       <div class="mcp-section">
         <h3 class="mcp-h">第二步 · 配置到你的 AI</h3>
-        <p class="mcp-p">选一种方式，二选一即可：</p>
-
-        <div class="mcp-method-tabs">
-          <button class="mcp-method-tab active" data-method="auto">方式 A · 让 AI 自己装（推荐，0 门槛）</button>
-          <button class="mcp-method-tab" data-method="manual">方式 B · 手动粘贴配置</button>
-        </div>
-
-        <div class="mcp-method-panel" id="mcpMethodAuto">
-          <p class="mcp-p">生成 Token 后，点击下方按钮复制一段话，直接粘贴到 AI 对话框发送即可。AI 会自动完成安装和配置，你什么都不用管。</p>
-          <div class="mcp-ai-copy">
-            <textarea id="mcpAiInstruction" class="mcp-ai-text" readonly rows="8" placeholder="先在上方生成 Token，这里会出现可复制的内容…"></textarea>
-            <div style="margin-top:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-              <button class="btn btn-primary" id="mcpCopyAiBtn" disabled>复制给 AI 的话</button>
-              <span class="mcp-tip">粘贴到对话框直接发送，AI 会自己搞定剩下的事。</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="mcp-method-panel" id="mcpMethodManual" style="display:none">
-          <p class="mcp-p">生成 Token 后，把下方 JSON 配置粘贴到你 AI 客户端的 MCP 设置里。</p>
-          <div class="mcp-config-block" id="mcpConfigBlock" style="display:none">
-            <pre id="mcpConfigPre"></pre>
-            <button class="btn" id="mcpConfigCopy">复制配置</button>
-          </div>
-          <p class="mcp-p" style="margin-top:16px;font-size:0.8rem">各客户端配置入口：</p>
-          <ul class="mcp-list" style="font-size:0.8rem;line-height:1.8">
-            <li><strong>Claude Desktop</strong>（Mac）：菜单栏 Claude → Settings → Developer → Edit Config</li>
-            <li><strong>Claude Desktop</strong>（Windows）：系统托盘 Claude → Settings → Developer → Edit Config</li>
-            <li><strong>Cursor</strong>：Settings → MCP → Add new MCP Server</li>
-            <li><strong>Claude Code</strong>（命令行）：运行 <code>claude mcp add autothole -- npx -y autothole-mcp</code>，然后设环境变量 <code>AUTOTREEHOLE_URL</code> 和 <code>AUTOTREEHOLE_TOKEN</code></li>
-          </ul>
-          <p class="mcp-p" style="font-size:0.8rem;margin-top:8px">配置后重启客户端，确认 autothole 服务已连接即可。</p>
-        </div>
+        <ul class="mcp-list mcp-steps">
+          <li><strong>Claude Code</strong>（命令行）：<code id="mcpClaudeCmd"></code></li>
+          <li><strong>Cherry Studio</strong>：设置 → MCP 服务器 → 添加，类型选「流式 HTTP」，URL 填上方地址</li>
+          <li><strong>Cursor</strong>：Settings → MCP → Add new HTTP MCP Server，URL 填上方地址</li>
+          <li><strong>其他客户端</strong>：只要支持 MCP Streamable HTTP，把地址当作服务器 URL 即可</li>
+        </ul>
+        <p class="mcp-p" style="font-size:0.8rem;margin-top:12px">配置后重启客户端，确认 autothole 服务已连接即可。</p>
       </div>
 
       <div class="mcp-section">
@@ -2616,9 +2588,9 @@ mark{
       <div class="mcp-section">
         <h3 class="mcp-h">常见问题</h3>
         <div class="mcp-faq">
-          <div class="mcp-faq-item"><span class="mcp-faq-q">Token 丢了怎么办？</span><span class="mcp-faq-a">在本页点"撤销"删掉旧 Token，再新建一个即可。旧 Token 立即失效。</span></div>
-          <div class="mcp-faq-item"><span class="mcp-faq-q">提示频率限制？</span><span class="mcp-faq-a">每 Token 每分钟 20 次、每天 500 次，正常对话远低于此。触发后稍等片刻重试。</span></div>
-          <div class="mcp-faq-item"><span class="mcp-faq-q">Token 能给别人用吗？</span><span class="mcp-faq-a">不能。Token 绑定了你的设备和账号，换设备/换人会自动失效。</span></div>
+          <div class="mcp-faq-item"><span class="mcp-faq-q">需要登录或 Token 吗？</span><span class="mcp-faq-a">不需要。MCP 接口全开放，只读、按 IP 限流（每 IP 每分钟 30 次），正常使用完全够用。</span></div>
+          <div class="mcp-faq-item"><span class="mcp-faq-q">AI 能帮我收藏、订阅或生成报告吗？</span><span class="mcp-faq-a">不能。MCP 只提供只读查询工具，写操作和 AI 报告请在网站上登录后使用。</span></div>
+          <div class="mcp-faq-item"><span class="mcp-faq-q">数据和网站同步吗？</span><span class="mcp-faq-a">完全同步。帖子、评论、周报与网站数据同源，实时读取。</span></div>
         </div>
       </div>
     </div>
@@ -2715,8 +2687,32 @@ function blockIfGuest(actionName){
     alert(`您正在使用内部只读预览模式，"${actionName}"需要登录后才能使用。\n请访问首页完成登录。`);
     return true;
   }
+  // 浏览模式（未登录）：提示并唤起登录面板，不硬拦内容
+  if(!authAuthorized){
+    if(typeof flash === 'function') flash(`"${actionName}"需要登录后使用`);
+    openLoginOverlay();
+    return true;
+  }
   return false;
 }
+
+/** 唤起登录面板（浏览模式下点"登录"或触发需登录操作时调用） */
+function openLoginOverlay(){
+  const ov = document.getElementById('authOverlay');
+  if(!ov) return;
+  const titleEl = document.getElementById('authTitle');
+  if(titleEl) titleEl.textContent = 'AutoTreehole';
+  const tagEl = document.querySelector('.auth-tagline');
+  if(tagEl) tagEl.textContent = '不再错过每一条有价值的树洞';
+  switchAuthPanel('login');
+  ov.classList.remove('hidden');
+}
+
+// 头部"登录"按钮：唤起登录面板
+(function(){
+  const btn = document.getElementById('loginEntryBtn');
+  if(btn) btn.addEventListener('click', openLoginOverlay);
+})();
 
 // 状态
 let currentProvider = null;        // 当前选中：'public:<name>' 或 'custom:<id>'
@@ -2755,10 +2751,11 @@ async function api(path, options = {}, {retries = 3, retryDelay = 800} = {}){
       try{ data = await resp.json(); }
       catch(e){ throw new Error('响应解析失败（HTTP ' + resp.status + '）'); }
       if(!resp.ok){
-        // 401：登录态失效（token 过期/未登录），刷新页面回到登录入口
-        // 访客模式（/findus/）下 401 是预期行为（写接口需登录），直接抛错、绝不刷新页面，
-        // 否则会陷入"401 → reload → 再 401"的死循环，并打爆限流
-        if(resp.status === 401 && !path.startsWith('/auth/') && !GUEST_MODE){
+        // 401：登录态失效（token 过期），刷新页面回到登录入口。
+        // 浏览模式（未登录）/ 访客模式（/findus/）下 401 是预期行为（写接口需登录），
+        // 直接静默抛错、绝不刷新页面，否则会陷入"401 → reload → 再 401"的死循环，并打爆限流
+        const browseMode = !authAuthorized; // 未登录或登录态已丢失
+        if(resp.status === 401 && !path.startsWith('/auth/') && !browseMode){
           // 防止 401→reload→401 死循环打爆限流：30 秒内最多自动刷新一次
           // （window 标记在刷新后即丢失，必须用 sessionStorage 才能跨刷新生效）
           const last = Number(sessionStorage.getItem('authReloadAt') || 0);
@@ -2772,15 +2769,16 @@ async function api(path, options = {}, {retries = 3, retryDelay = 800} = {}){
         }
         const msg = (data && (data.error || data.message)) || ('HTTP ' + resp.status);
         const err = new Error(msg);
+        if([400,401,403,404].includes(resp.status)) err.noRetry = true;
         // 透传后端返回的 code（如 QUOTA），并标记不重试
         if(data && data.code){ err.code = data.code; err.noRetry = true; }
-        // 429 限流：立即失败不重试（重试只会加剧限流）；访客模式下静默
+        // 429 限流：立即失败不重试（重试只会加剧限流）；浏览/访客模式下静默
         if(resp.status === 429){
           err.noRetry = true;
-          if(GUEST_MODE) err.silent = true;
+          if(GUEST_MODE || authIsGuest) err.silent = true;
         }
-        // 访客模式下的 401 标记静默（后台预加载的需登录接口失败不弹提示）
-        if(resp.status === 401 && GUEST_MODE) err.silent = true;
+        // 浏览/访客模式下的 401 标记静默（后台预加载的需登录接口失败不弹提示）
+        if(resp.status === 401 && (GUEST_MODE || authIsGuest)) err.silent = true;
         throw err;
       }
       return data;
@@ -2851,10 +2849,16 @@ async function checkAuth(){
       return true;
     }
   }catch(e){ /* ignore */ }
-  // 未授权，显示验证遮罩
-  document.getElementById('authOverlay').classList.remove('hidden');
+  // 未登录（2026-11-28 读类全开放）：进入浏览模式，不再弹登录墙。
+  // 浏览模式语义与 /findus/ 访客一致：只读、不写 track、需登录接口 401 静默；
+  // AI 报告/收藏/订阅等操作触发时提示登录，头部"登录"按钮随时可唤起登录面板。
+  authIsGuest = true;
+  document.getElementById('authOverlay').classList.add('hidden');
+  document.getElementById('pledgeOverlay').classList.add('hidden');
   document.getElementById('headerUser').classList.add('hidden');
-  return false;
+  const loginEntry = document.getElementById('loginEntryBtn');
+  if(loginEntry) loginEntry.classList.remove('hidden');
+  return true;
 }
 
 // 加载应用主数据（init 与承诺完成后共用，避免遗漏 loadProviders 等）
@@ -2974,7 +2978,7 @@ function setupAvatarMenu(){
   document.addEventListener('keydown', (e) => {
     if(e.key === 'Escape' && !menu.hidden) menu.hidden = true;
   });
-  // 退出登录
+  // 退出登录：回到浏览模式（读类全开放），不再弹登录墙
   menu.querySelector('[data-action="logout"]').addEventListener('click', async () => {
     menu.hidden = true;
     try{ await api('/auth/logout', {method:'POST', body:{}}); }catch(e){}
@@ -2982,11 +2986,12 @@ function setupAvatarMenu(){
     authEmail = '';
     authAvatarSeed = '';
     authIsInvite = false;
+    authIsGuest = true; // 回到浏览模式
     document.getElementById('headerUser').classList.add('hidden');
     document.getElementById('pledgeOverlay').classList.add('hidden');
-    document.getElementById('authOverlay').classList.remove('hidden');
-    // 重置当前 Tab
-    switchAuthPanel('login');
+    document.getElementById('authOverlay').classList.add('hidden');
+    const loginEntry = document.getElementById('loginEntryBtn');
+    if(loginEntry) loginEntry.classList.remove('hidden');
   });
 }
 document.addEventListener('DOMContentLoaded', setupAvatarMenu);
@@ -3004,13 +3009,17 @@ async function acceptPledge(){
   }
 }
 
-// 不同意承诺：登出并返回验证入口，不进入网页
+// 不同意承诺：登出并回到浏览模式（读类全开放，仍可正常浏览）
 async function rejectPledge(){
   try{ await api('/auth/logout', {method:'POST', body:{}}); }catch(e){ /* ignore */ }
   authAuthorized = false;
   authEmail = '';
+  authIsGuest = true;
   document.getElementById('pledgeOverlay').classList.add('hidden');
-  document.getElementById('authOverlay').classList.remove('hidden');
+  document.getElementById('authOverlay').classList.add('hidden');
+  const loginEntry = document.getElementById('loginEntryBtn');
+  if(loginEntry) loginEntry.classList.remove('hidden');
+  loadAppData();
 }
 
 function authSetError(panelId, msg){
@@ -3037,6 +3046,9 @@ async function authLogin(){
     authEmail = data.email;
     authAvatarSeed = data.avatarSeed || '';
     authIsInvite = !!data.isInvite;
+    authIsGuest = false; // 退出浏览模式
+    const loginEntry = document.getElementById('loginEntryBtn');
+    if(loginEntry) loginEntry.classList.add('hidden');
     document.getElementById('authOverlay').classList.add('hidden');
     document.getElementById('pledgeOverlay').classList.remove('hidden');
   }catch(e){
@@ -3099,6 +3111,9 @@ async function authRegister(){
     authEmail = data.email;
     authAvatarSeed = data.avatarSeed || '';
     authIsInvite = false;
+    authIsGuest = false; // 退出浏览模式
+    const loginEntry = document.getElementById('loginEntryBtn');
+    if(loginEntry) loginEntry.classList.add('hidden');
     document.getElementById('authOverlay').classList.add('hidden');
     document.getElementById('pledgeOverlay').classList.remove('hidden');
     if(typeof flash === 'function') flash(data.message || '注册成功，已自动登录');
@@ -3531,9 +3546,6 @@ function switchPanel(name, opts = {}){
   if(name === 'subscribe'){
     loadSubscriptions();
   }
-  if(name === 'mcp'){
-    loadMcpTokens();
-  }
   if(name === 'detail'){
     // 直接通过 Tab 进入详情，清除返回来源、隐藏返回按钮
     detailOrigin = null;
@@ -3545,118 +3557,18 @@ document.querySelectorAll('.tab-btn').forEach(b => {
   b.addEventListener('click', () => switchPanel(b.dataset.panel));
 });
 
-/* ==================== MCP 页面：Token 管理 ==================== */
-let mcpLastConfigSnippet = '';
-let mcpLastAiInstruction = '';
-
-async function loadMcpTokens(){
-  // 邀请码用户隐藏 Token 管理
-  const forbid = document.getElementById('mcpTokenForbid');
-  const panel = document.getElementById('mcpTokenPanel');
-  if(authEmail && authEmail.startsWith('invite:')){
-    if(forbid) forbid.style.display = 'block';
-    if(panel) panel.style.display = 'none';
-    return;
-  }
-  if(forbid) forbid.style.display = 'none';
-  if(panel) panel.style.display = 'block';
-  const body = document.getElementById('mcpTokenBody');
-  if(!body) return;
-  try{
-    const data = await api('/agent/token/list');
-    if(!data.tokens || !data.tokens.length){
-      body.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--fg-secondary);padding:24px">还没有 Token，点击上方"新建"创建一个</td></tr>';
-      return;
-    }
-    const nowSec = Math.floor(Date.now() / 1000);
-    body.innerHTML = data.tokens.map(t => {
-      const created = new Date(t.created_at * 1000).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai'});
-      const used = t.last_used_at ? new Date(t.last_used_at * 1000).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai'}) : '未使用';
-      // 有效期：展示到期日期 + 剩余天数；不足 7 天标红
-      let expireCell = '<span style="color:var(--fg-tertiary)">长期</span>';
-      if(t.expire_at && t.expire_at > 0){
-        const expDate = new Date(t.expire_at * 1000).toLocaleDateString('zh-CN', {timeZone:'Asia/Shanghai'});
-        const daysLeft = Math.ceil((t.expire_at - nowSec) / 86400);
-        if(daysLeft <= 0){
-          expireCell = `<span style="color:var(--danger)" title="已过期，将自动失效">已过期</span>`;
-        }else if(daysLeft <= 7){
-          expireCell = `<span style="color:var(--danger)" title="即将过期">${expDate}<br><span style="font-size:0.733rem">剩 ${daysLeft} 天</span></span>`;
-        }else{
-          expireCell = `<span style="color:var(--fg-secondary);font-size:0.8rem">${expDate}<br><span style="font-size:0.733rem;color:var(--fg-tertiary)">剩 ${daysLeft} 天</span></span>`;
-        }
-      }
-      return `<tr>
-        <td data-label="标签">${esc(t.label || '(无标签)')}</td>
-        <td data-label="创建" style="color:var(--fg-secondary);font-size:0.8rem">${created}</td>
-        <td data-label="最近使用" style="color:var(--fg-secondary);font-size:0.8rem">${used}</td>
-        <td data-label="调用" style="color:var(--fg-secondary)">${t.call_count}</td>
-        <td data-label="有效期">${expireCell}</td>
-        <td data-label="操作"><button class="mcp-revoke" data-id="${t.id}">撤销</button></td>
-      </tr>`;
-    }).join('');
-    body.querySelectorAll('.mcp-revoke').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        if(blockIfGuest('撤销 MCP Token')) return;
-        if(!confirm('确定撤销这个 Token 吗？撤销后使用该 Token 的 Agent 将立即无法访问。')) return;
-        try{
-          await api('/agent/token/revoke', {method:'POST', body:{id:parseInt(btn.dataset.id, 10)}});
-          loadMcpTokens();
-        }catch(e){ alert('撤销失败：' + e.message); }
-      });
-    });
-  }catch(e){ /* ignore */ }
-}
-
-async function createMcpToken(){
-  if(blockIfGuest('创建 MCP Token')) return;
-  const label = document.getElementById('mcpTokenLabel').value.trim();
-  try{
-    const data = await api('/agent/token/create', {method:'POST', body:{label}});
-    document.getElementById('mcpTokenLabel').value = '';
-    mcpLastConfigSnippet = JSON.stringify(data.config_snippet, null, 2);
-    mcpLastAiInstruction = data.ai_instruction || '';
-    const ai = document.getElementById('mcpAiInstruction');
-    const aiBtn = document.getElementById('mcpCopyAiBtn');
-    if(ai){ ai.value = mcpLastAiInstruction; ai.scrollTop = 0; }
-    if(aiBtn) aiBtn.disabled = !mcpLastAiInstruction;
-    const cfgBlock = document.getElementById('mcpConfigBlock');
-    const cfgPre = document.getElementById('mcpConfigPre');
-    if(cfgPre) cfgPre.textContent = mcpLastConfigSnippet;
-    if(cfgBlock) cfgBlock.style.display = 'block';
-    showMcpTokenModal(data.token, data);
-    loadMcpTokens();
-  }catch(e){ alert('创建失败：' + e.message); }
-}
-
-function showMcpTokenModal(token, data){
-  const ttlDays = (data && data.ttl_days) ? data.ttl_days : 180;
-  const expireAt = (data && data.expire_at) ? data.expire_at : 0;
-  const expireStr = expireAt ? new Date(expireAt * 1000).toLocaleDateString('zh-CN', {timeZone:'Asia/Shanghai'}) : '';
-  const overlay = document.createElement('div');
-  overlay.className = 'mcp-modal';
-  overlay.innerHTML = `<div class="mcp-modal-card">
-    <h3>Token 已生成</h3>
-    <p class="mcp-warn">⚠️ 明文仅展示这一次，请立即复制保存。遗失只能撤销重建。</p>
-    <p style="font-size:0.867rem;color:var(--fg);margin:0 0 12px;">你的 Token${expireStr ? `（有效期至 ${expireStr}，约 ${ttlDays} 天，过期需重新生成）` : ''}：</p>
-    <pre>${esc(token)}</pre>
-    <p style="font-size:0.867rem;color:var(--fg);margin:0 0 12px;">👉 推荐：直接复制这段话给 AI，它会自己完成配置（0 门槛）：</p>
-    <pre class="mcp-ai-pre">${esc(mcpLastAiInstruction || '')}</pre>
-    <p style="font-size:0.867rem;color:var(--fg);margin:0 0 12px;">Claude Code 配置片段（手动配置用）：</p>
-    <pre>${esc(mcpLastConfigSnippet)}</pre>
-    <div class="mcp-modal-actions">
-      <button class="btn" id="mcpModalCopyToken">复制 Token</button>
-      <button class="btn btn-primary" id="mcpModalCopyAi">复制给 AI 的文案</button>
-      <button class="btn" id="mcpModalCopyConfig">复制配置</button>
-      <button class="btn" id="mcpModalClose">我已保存</button>
-    </div>
-  </div>`;
-  document.body.appendChild(overlay);
-  overlay.querySelector('#mcpModalCopyToken').addEventListener('click', () => copyText(token, 'Token 已复制'));
-  overlay.querySelector('#mcpModalCopyAi').addEventListener('click', () => copyText(mcpLastAiInstruction || '', '已复制，直接粘贴给 AI 即可'));
-  overlay.querySelector('#mcpModalCopyConfig').addEventListener('click', () => copyText(mcpLastConfigSnippet, '配置已复制'));
-  overlay.querySelector('#mcpModalClose').addEventListener('click', () => overlay.remove());
-  overlay.addEventListener('click', e => { if(e.target === overlay) overlay.remove(); });
-}
+/* ==================== MCP 页面：全开放地址展示 ==================== */
+// 2026-11-28 起 MCP 全开放：不再生成/管理 Token，只展示地址与接入方式
+const MCP_URL = location.origin + '/mcp';
+(function(){
+  const urlEl = document.getElementById('mcpUrlText');
+  const cmdEl = document.getElementById('mcpClaudeCmd');
+  if(urlEl) urlEl.textContent = MCP_URL;
+  if(cmdEl) cmdEl.textContent = 'claude mcp add --transport http autothole ' + MCP_URL;
+  document.addEventListener('click', e => {
+    if(e.target && e.target.id === 'mcpUrlCopy') copyText(MCP_URL, 'MCP 地址已复制');
+  });
+})();
 
 function copyText(text, msg){
   if(navigator.clipboard && navigator.clipboard.writeText){
@@ -3669,26 +3581,6 @@ function fallbackCopy(text, msg){
   try{ document.execCommand('copy'); toast(msg); }catch(e){ alert('请手动复制'); }
   document.body.removeChild(ta);
 }
-
-(function(){
-  document.addEventListener('click', e => {
-    if(e.target && e.target.id === 'mcpTokenCreateBtn') createMcpToken();
-    if(e.target && e.target.id === 'mcpConfigCopy') copyText(mcpLastConfigSnippet, '配置已复制');
-    if(e.target && e.target.id === 'mcpCopyAiBtn'){
-      if(mcpLastAiInstruction) copyText(mcpLastAiInstruction, '已复制，直接粘贴给 AI 即可');
-    }
-    // MCP 配置方式 tab 切换
-    if(e.target && e.target.classList && e.target.classList.contains('mcp-method-tab')){
-      const method = e.target.dataset.method;
-      document.querySelectorAll('.mcp-method-tab').forEach(t => t.classList.toggle('active', t === e.target));
-      document.getElementById('mcpMethodAuto').style.display = method === 'auto' ? 'block' : 'none';
-      document.getElementById('mcpMethodManual').style.display = method === 'manual' ? 'block' : 'none';
-    }
-  });
-  document.addEventListener('keydown', e => {
-    if(e.key === 'Enter' && document.activeElement && document.activeElement.id === 'mcpTokenLabel') createMcpToken();
-  });
-})();
 
 /* ==================== 移动端左右滑动切换导航 ==================== */
 // 仅在窄屏启用；左右滑动切换至上/下一个主导航面板（跳过详情页）
@@ -3873,33 +3765,21 @@ async function loadOverviewHot(silent){
   grid24h.dataset.cacheKey = key24;
   grid7d.dataset.cacheKey = key7;
 
-  // 静默刷新（60s 自动刷新）：若已有完整缓存，直接后台更新完整数据，
-  // 不重渲染首批，避免用户展开完整数据时出现"完整→6条→完整"的闪烁
-  if(silent && overviewCache[key24] !== null && overviewCache[key7] !== null){
-    loadFullOverview(grid24h, key24, 1);
-    loadFullOverview(grid7d,  key7,  7);
-    return;
-  }
-
-  // ===== 第一批：快速加载前 6 条，首屏立即可见 =====
-  const [fast24, fast7] = await Promise.allSettled([
-    api(`/hot?days=1&min_like=10&limit=6&sort=${overviewSort.d24}`),
-    api(`/hot?days=7&min_like=10&limit=6&sort=${overviewSort.d7}`)
-  ]);
-  const posts24_fast = fast24.status==='fulfilled' ? (fast24.value.posts||[]) : null;
-  const posts7_fast  = fast7.status==='fulfilled'  ? (fast7.value.posts||[])  : null;
-  renderBubbleGrid(grid24h, posts24_fast, fast24.status==='rejected' ? fast24.reason : null);
-  renderBubbleGrid(grid7d,  posts7_fast,  fast7.status==='rejected'  ? fast7.reason  : null);
-
-  // 预创建"展开全部"按钮：即使首批只有 6 条，也先露出按钮，
-  // 用户点击时若完整数据未加载完则显示 loading 转圈
-  ensureOverviewToggle(grid24h, key24);
-  ensureOverviewToggle(grid7d, key7);
-
-  // ===== 第二批：后台静默加载完整数据（最多 100 条）=====
-  // 加载完成后缓存数据，若用户已展开则自动替换；未展开则在点击展开时使用缓存
-  loadFullOverview(grid24h, key24, 1);
-  loadFullOverview(grid7d, key7, 7);
+  await Promise.all([ [grid24h, key24, 1], [grid7d, key7, 7] ].map(async ([grid, key, days]) => {
+    if(silent && overviewCache[key] !== null){
+      loadFullOverview(grid, key, days);
+      return;
+    }
+    const sort = key.endsWith('_time') ? 'time' : 'like';
+    try{
+      const data = await api(`/hot?days=${days}&min_like=10&page_size=6&sort=${sort}`);
+      if(grid.dataset.cacheKey !== key || overviewCache[key + 'Loading']) return;
+      renderBubbleGrid(grid, data.posts, null);
+      if(data.total > data.posts.length) ensureOverviewToggle(grid, key);
+    }catch(error){
+      if(grid.dataset.cacheKey === key && !silent) renderBubbleGrid(grid, null, error);
+    }
+  }));
 }
 
 // 切换概览热帖排序（range: 'd24' | 'd7'；sort: 'like' | 'time'）
@@ -3972,11 +3852,9 @@ function ensureOverviewToggle(grid, cacheKey){
           btn.innerHTML = '收起' + ARROW;
           btn.style.display = '';
         }
-      }else if(overviewCache[cacheKey + 'Loading']){
-        // 完整数据还在加载：显示 loading 转圈，loadFullOverview 完成后会自动替换
-        toggleBtn.innerHTML = '<span class="spinner" style="width:14px;height:14px;border-width:1.5px"></span> 加载更多…';
       }else{
-        toggleBtn.innerHTML = '收起' + ARROW;
+        loadFullOverview(grid, cacheKey, cacheKey.startsWith('d24_') ? 1 : 7);
+        toggleBtn.innerHTML = '加载更多…';
       }
     }else{
       toggleBtn.innerHTML = '展开全部' + ARROW;
@@ -3990,7 +3868,7 @@ function loadFullOverview(grid, cacheKey, days, force){
   overviewCache[cacheKey + 'Loading'] = true;
   // 排序规则从 cacheKey 解析（如 d24_time → time），保证数据与缓存 key 一致
   const sort = cacheKey.endsWith('_time') ? 'time' : 'like';
-  api(`/hot?days=${days}&min_like=10&limit=100&sort=${sort}`).then(data => {
+  api(`/hot?days=${days}&min_like=10&page_size=100&sort=${sort}`).then(data => {
     overviewCache[cacheKey] = data.posts || [];
     overviewCache[cacheKey + 'Loading'] = false;
     // grid 当前展示的已不是该 cacheKey（用户切换排序）：只更新缓存，不动视图
@@ -4014,7 +3892,12 @@ function loadFullOverview(grid, cacheKey, days, force){
         toggleBtn.innerHTML = '收起' + ARROW;
       }
     }
-  }).catch(() => { overviewCache[cacheKey + 'Loading'] = false; });
+  }).catch(error => {
+    overviewCache[cacheKey + 'Loading'] = false;
+    if(grid.dataset.cacheKey !== cacheKey) return;
+    if(grid.querySelector('.bubble-card')) ensureOverviewToggle(grid, cacheKey);
+    else renderBubbleGrid(grid, null, error);
+  });
 }
 
 function renderBubbleGrid(grid, posts, err){
@@ -4135,12 +4018,12 @@ function renderPostList(posts, container, keyword){
   container.innerHTML = `<div class="result-count">共 <b>${posts.length}</b> 条结果</div>
     <div class="post-list">${posts.map(p => postItemHTML(p, keyword)).join('')}</div>`;
   // 仅对实际被截断的帖子显示「展开全文」按钮
-  container.querySelectorAll('.post-text').forEach(body => {
-    if(body.scrollHeight <= body.clientHeight + 2){
-      const btn = body.parentElement.querySelector('.post-toggle');
-      if(btn) btn.style.display = 'none';
-    }
-  });
+  const shortBodies = Array.from(container.querySelectorAll('.post-text'))
+    .filter(body => body.scrollHeight <= body.clientHeight + 2);
+  for(const body of shortBodies){
+    const btn = body.parentElement.querySelector('.post-toggle');
+    if(btn) btn.style.display = 'none';
+  }
   container.querySelectorAll('.post-toggle').forEach(btn => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -4239,7 +4122,9 @@ document.getElementById('hotSortSwitch').querySelectorAll('button').forEach(b =>
   });
 });
 
+let hotRequest = 0;
 async function loadHot(silent){
+  const request = ++hotRequest;
   const box = document.getElementById('hotList');
   const pager = document.getElementById('hotPager');
 
@@ -4255,18 +4140,20 @@ async function loadHot(silent){
       if(keyword.length > 80){ if(!silent) flash('error', '关键词最多 80 个字符'); return; }
       // 关键词搜索：走 /search（后端支持 page/page_size/sort 分页，返回 total）
       const data = await api(`/search?keyword=${encodeURIComponent(keyword)}&page=${hotPage}&page_size=${HOT_PAGE_SIZE}&days=${HOT_DAYS}&sort=${hotSort}`);
+      if(request !== hotRequest) return;
       renderPostList(data.posts || [], box, keyword);
       renderHotPager(data); // total 已知 → 渲染页码分页器
       if(!silent) flash('success', `搜索完成：共 ${data.total || 0} 条 · 第 ${hotPage} 页 "${keyword}"`);
     } else {
       const data = await api(`/hot?days=${HOT_DAYS}&page=${hotPage}&page_size=${HOT_PAGE_SIZE}&sort=${hotSort}`);
+      if(request !== hotRequest) return;
       renderPostList(data.posts || [], box, null);
       renderHotPager(data);
       const sortLabel = hotSort === 'time' ? '时间最近' : '收藏量降序';
       if(!silent) flash('success', `已加载：第 ${hotPage} 页 · ${sortLabel} · 共 ${data.total || 0} 条`);
     }
   }catch(e){
-    if(!silent){ box.innerHTML = ''; pager.style.display = 'none'; flash('error', '加载失败：' + e.message); }
+    if(request === hotRequest && !silent){ box.innerHTML = ''; pager.style.display = 'none'; flash('error', '加载失败：' + e.message); }
   }
 }
 
@@ -5106,11 +4993,13 @@ function showPostByPid(pid) {
   loadDetail(pid);
 }
 
+let detailRequest = 0;
 async function loadDetail(pidOverride){
   let pid = pidOverride || document.getElementById('detailPid').value.trim();
   if(!/^\d+$/.test(pid)){ flash('error', 'PID 无效：请输入纯数字的帖子编号'); return; }
   pid = parseInt(pid, 10);
   if(pid < 1){ flash('error', 'PID 需为正整数'); return; }
+  const request = ++detailRequest;
   const area = document.getElementById('detailArea');
   area.innerHTML = `<div class="card" style="padding:0">${skeletonList(2)}</div>`;
 
@@ -5120,8 +5009,9 @@ async function loadDetail(pidOverride){
 
   try{
     const data = await api(`/show?pid=${pid}`);
-    renderDetail(data, area);
+    if(request === detailRequest) renderDetail(data, area);
   }catch(e){
+    if(request !== detailRequest) return;
     area.innerHTML = `<div class="empty-state">
       <svg viewBox="0 0 16 16" fill="currentColor" style="color:var(--danger)"><path d="M8 0a8 8 0 100 16A8 8 0 008 0zm3.78 5.97L9.78 8l2 2.03a.75.75 0 11-1.06 1.06L8.72 9.06l-2.03 2.03a.75.75 0 11-1.06-1.06L7.66 8l-2.03-2.03a.75.75 0 011.06-1.06L8.72 6.94l2-2.03a.75.75 0 011.06 1.06z"/></svg>
       <div>加载失败</div><div style="font-size:0.8rem;margin-top:4px">${esc(e.message)}</div></div>`;

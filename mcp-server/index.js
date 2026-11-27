@@ -30,16 +30,12 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 
 const BASE_URL = (process.env.AUTOTREEHOLE_URL || "").replace(/\/+$/, "");
+// 2026-11-28 起后端全开放：Token 可不填（保留参数仅为向后兼容旧配置）
 const TOKEN = process.env.AUTOTREEHOLE_TOKEN || "";
 
-if (!BASE_URL || !TOKEN) {
-  console.error("[autothole-mcp] 缺少配置：请设置 AUTOTREEHOLE_URL 和 AUTOTREEHOLE_TOKEN 环境变量。");
-  console.error("在 Claude Code 的 MCP 配置中 env 块内填写，详见 AutoTreehole 网站的 MCP 页面。");
-  process.exit(1);
-}
-
-if (!TOKEN.startsWith("ath_")) {
-  console.error("[autothole-mcp] AUTOTREEHOLE_TOKEN 格式错误，应以 ath_ 开头。");
+if (!BASE_URL) {
+  console.error("[autothole-mcp] 缺少配置：请设置 AUTOTREEHOLE_URL 环境变量。");
+  console.error("在 Claude Code 的 MCP 配置中 env 块内填写站点地址，详见 AutoTreehole 网站的 MCP 页面。");
   process.exit(1);
 }
 
@@ -123,10 +119,9 @@ async function callApi(path) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
-    const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${TOKEN}` },
-      signal: controller.signal,
-    });
+    const headers = {};
+    if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`; // 旧配置兼容，后端已不再校验
+    const resp = await fetch(url, { headers, signal: controller.signal });
     const json = await resp.json();
     return json;
   } finally {

@@ -7,6 +7,7 @@
  */
 
 const path = require("path");
+const { runSearch } = require("./post-search");
 require("dotenv").config({ path: path.join(__dirname, "../../.env") });
 
 const http = require("http");
@@ -15,6 +16,10 @@ const url = require("url");
 const fs = require("fs");
 const crypto = require("crypto");
 const nodemailer = require("nodemailer");
+// MCP（Model Context Protocol）：/mcp HTTP 直连端点，全开放免鉴权
+const { Server: McpServer } = require("@modelcontextprotocol/sdk/server/index.js");
+const { StreamableHTTPServerTransport } = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
+const { ListToolsRequestSchema, CallToolRequestSchema } = require("@modelcontextprotocol/sdk/types.js");
 
 // ==================== 配置 ====================
 const DB_PATH = process.env.TREEHOLE_DB_PATH || "./treehole.db";
@@ -70,16 +75,9 @@ const GLOBAL_REPORT_LIMIT_PER_DAY = 500;
 const IP_DAILY_REPORT_LIMIT = 30;
 const DAY_MS = 86_400_000;
 
-// Agent 接入：个人 API Token 限流（独立桶，按 token）
-const AGENT_RATE_PER_MIN = 20;    // 每 token 每分钟
-const AGENT_RATE_PER_DAY = 500;   // 每 token 每天
-const AGENT_GLOBAL_PER_MIN = 60;  // 全局每分钟（保护小机器）
-const AGENT_MAX_TOKENS_PER_USER = 3;  // 每账号最多 Token 数
+// Agent 接入（2026-11-28 起全开放：免 Token、免登录，走统一 IP 限流）
 const AGENT_LIST_LIMIT = 30;      // 列表接口单次最大返回数
 const AGENT_DIGEST_DEFAULT_DAYS = 3;  // digest 默认回看天数
-// Agent 安全：Token 绑定首次使用的 IP+UA 指纹（防止传播后任意校外用户使用）
-const AGENT_FINGERPRINT_BIND_WINDOW_SEC = 7 * 24 * 3600; // 首次使用后 7 天内仍允许指纹锁定完成（兜底）
-const AGENT_FINGERPRINT_GRACE_MIN = 5; // 指纹建立缓冲期（分钟）：该期间允许多个 IP 绑定（避免本地 npx/客户端预热误锁）
 
 // 输入限制
 const MAX_KEYWORD_LEN = 80;
@@ -181,9 +179,6 @@ setInterval(probeAllProviders, 10 * 60 * 1000).unref?.();
 
 // ==================== 频率限制 ====================
 const rateBuckets = new Map();
-// Agent Token 限流桶：token_hash -> { min:[ts], day:[ts] }
-const agentRateBuckets = new Map();
-let agentGlobalMin = []; // 全局每分钟计数
 // 全局报告计数（分钟级 + 日级）
 let globalReportMin = [];
 let globalReportDay = [];
@@ -289,43 +284,13 @@ setInterval(() => {
   }
 }, RATE_WINDOW_MS);
 
-/**
- * Agent Token 限流（独立桶，按 token_hash 计量）
- * @returns {boolean} true=允许，false=超限
- */
-function agentRateLimit(tokenHash) {
-  const now = Date.now();
-  let b = agentRateBuckets.get(tokenHash);
-  if (!b) { b = { min: [], day: [] }; agentRateBuckets.set(tokenHash, b); }
-  // 每 token 每分钟
-  b.min = b.min.filter((t) => now - t < RATE_WINDOW_MS);
-  if (b.min.length >= AGENT_RATE_PER_MIN) return false;
-  // 每 token 每天
-  b.day = b.day.filter((t) => now - t < DAY_MS);
-  if (b.day.length >= AGENT_RATE_PER_DAY) return false;
-  // 全局每分钟
-  agentGlobalMin = agentGlobalMin.filter((t) => now - t < RATE_WINDOW_MS);
-  if (agentGlobalMin.length >= AGENT_GLOBAL_PER_MIN) return false;
-  // 通过，记录
-  b.min.push(now); b.day.push(now); agentGlobalMin.push(now);
-  return true;
-}
-
-// 清理 Agent 限流桶
-setInterval(() => {
-  const now = Date.now();
-  for (const [h, b] of agentRateBuckets) {
-    if (b.min.every((t) => now - t >= RATE_WINDOW_MS) && b.day.every((t) => now - t >= DAY_MS)) {
-      agentRateBuckets.delete(h);
-    }
-  }
-}, RATE_WINDOW_MS);
-
 // ==================== 安全告警系统 ====================
 // 任何报错/超频/攻击/服务失败/可疑用户事件 → 入库 alert_logs + 邮件通知站长
-// 节流：同 type 事件 ALERT_THROTTLE_MS 内只发一封邮件（但每次都入库，保证日志完整）
-const ALERT_THROTTLE_MS = 10 * 60_000; // 10 分钟
-const alertLastNotify = new Map(); // type -> 上次发邮件时间戳
+// 所有事件入库。严重事件共用持久化邮件间隔，重启和多进程不会重置额度。
+const ALERT_MAIL_INTERVAL_SEC = 12 * 60 * 60;
+const ALERT_MAIL_ENABLED = !["false", "no", "off", "0", ""].includes(
+  (process.env.ALERT_MAIL_ENABLED || "false").trim().toLowerCase()
+);
 
 // 告警级别 → 邮件主题前缀 + emoji
 const ALERT_LEVEL_META = {
@@ -345,31 +310,27 @@ const ALERT_LEVEL_META = {
 function alertAdmin(level, type, subject, detail = "", ip = "") {
   const now = Date.now();
   const ts = new Date(now).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" });
-  // 1) 入库（每次都记，保证日志完整）
-  let notified = 0;
+  let alertId;
   try {
-    if (db) {
-      db.prepare(
-        "INSERT INTO alert_logs (level, type, subject, detail, ip, notified, created_at) VALUES (?,?,?,?,?,?,?)"
-      ).run(level, type, subject, detail.slice(0, 4000), ip, 0, Math.floor(now / 1000));
-    }
-  } catch (e) { /* 入库失败不阻断主流程 */ }
+    const database = ensureDb();
+    const seconds = Math.floor(now / 1000);
+    alertId = database.prepare(
+      "INSERT INTO alert_logs (level, type, subject, detail, ip, notified, created_at) VALUES (?,?,?,?,?,0,?)"
+    ).run(level, type, subject, detail.slice(0, 4000), ip, seconds).lastInsertRowid;
 
-  // 2) 节流：同 type 10 分钟内只发一封邮件
-  const last = alertLastNotify.get(type) || 0;
-  if (now - last < ALERT_THROTTLE_MS) {
-    return; // 节流期内，仅入库不发邮件
+    if (level !== "error" || !ALERT_MAIL_ENABLED || !SITE_OWNER_EMAIL || !MAIL_USER || !MAIL_PASS) return;
+    // 单条 SQLite 写操作原子登记接下来的发送尝试。
+    const reserved = database.prepare(`
+      INSERT INTO alert_mail_gate(id, attempted_at) VALUES (1, ?)
+      ON CONFLICT(id) DO UPDATE SET attempted_at = excluded.attempted_at
+      WHERE alert_mail_gate.attempted_at <= excluded.attempted_at - ?
+    `).run(seconds, ALERT_MAIL_INTERVAL_SEC);
+    if (!reserved.changes) return;
+  } catch (e) {
+    console.error(`[alert] 无法记录事件或登记邮件：${e.code || e.name}`);
+    return;
   }
-  alertLastNotify.set(type, now);
-  notified = 1;
-  try {
-    if (db) {
-      db.prepare("UPDATE alert_logs SET notified = 1 WHERE id = last_insert_rowid()").run();
-    }
-  } catch (e) { /* ignore */ }
 
-  // 3) 发邮件
-  if (!SITE_OWNER_EMAIL || !MAIL_USER) return;
   const meta = ALERT_LEVEL_META[level] || ALERT_LEVEL_META.warn;
   const html = `<div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;max-width:520px;margin:0 auto;padding:32px 24px;background:#F5F5F7;border-radius:12px;">
     <h2 style="color:#1D1D1F;font-size:18px;font-weight:600;margin-bottom:20px;">${meta.emoji} AutoTreehole 安全告警</h2>
@@ -381,28 +342,20 @@ function alertAdmin(level, type, subject, detail = "", ip = "") {
       <tr><td style="color:#86868B;vertical-align:top;">时间</td><td>${ts}</td></tr>
     </table>
     ${detail ? `<div style="background:#fff;border-radius:8px;padding:20px 24px;"><p style="color:#1D1D1F;font-size:13px;line-height:1.8;white-space:pre-wrap;">${esc(detail)}</p></div>` : ""}
-    <p style="color:#86868B;font-size:12px;margin-top:16px;">此邮件由 AutoTreehole 告警系统自动发送 · 同类事件 10 分钟内仅通知一次，完整日志见数据后台</p>
+    <p style="color:#86868B;font-size:12px;margin-top:16px;">此邮件由 AutoTreehole 告警系统自动发送 · 严重告警邮件至少间隔 12 小时，完整日志见数据后台</p>
   </div>`;
-  getMailer().sendMail({
+  Promise.resolve().then(() => getMailer().sendMail({
     from: MAIL_FROM,
     to: SITE_OWNER_EMAIL,
     subject: `${meta.tag} ${subject.slice(0, 60)}`,
     html,
-  }).then(() => {
-    console.log(`[alert] 已通知站长: [${level}] ${type} - ${subject}`);
+  })).then(() => {
+    db.prepare("UPDATE alert_logs SET notified = 1 WHERE id = ?").run(alertId);
+    console.log(`[alert] 已通知站长: [${level}] ${type}`);
   }).catch(e => {
-    console.error(`[alert] 邮件发送失败: ${e.message}`);
-    alertLastNotify.delete(type); // 发送失败则重置节流，允许下次重试
+    console.error(`[alert] 邮件投递或状态更新失败：${e.code || e.name}`);
   });
 }
-
-// 定时清理节流记录，避免内存泄漏
-setInterval(() => {
-  const now = Date.now();
-  for (const [type, t] of alertLastNotify) {
-    if (now - t >= ALERT_THROTTLE_MS) alertLastNotify.delete(type);
-  }
-}, 3600_000);
 
 // ==================== 工具函数 ====================
 
@@ -633,6 +586,8 @@ function ensureDb() {
       entered_at  INTEGER NOT NULL,
       last_active INTEGER
     );
+    CREATE INDEX IF NOT EXISTS idx_holes_search ON holes(timestamp, text, likenum);
+    CREATE INDEX IF NOT EXISTS idx_holes_popularity ON holes(likenum, pid, reply);
     CREATE INDEX IF NOT EXISTS idx_post_views_pid ON post_views(pid);
     CREATE INDEX IF NOT EXISTS idx_post_views_viewed_at ON post_views(viewed_at);
     CREATE INDEX IF NOT EXISTS idx_users_verified_at ON users(verified_at);
@@ -694,6 +649,10 @@ function ensureDb() {
     );
     CREATE INDEX IF NOT EXISTS idx_alert_logs_created ON alert_logs(created_at);
     CREATE INDEX IF NOT EXISTS idx_alert_logs_type ON alert_logs(type, created_at);
+    CREATE TABLE IF NOT EXISTS alert_mail_gate (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      attempted_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS weekly_reports (
       id         INTEGER PRIMARY KEY AUTOINCREMENT,
       week_start INTEGER NOT NULL,   -- 上周一 00:00（上海时间）的时间戳（秒）
@@ -803,7 +762,7 @@ function queryStats() {
   const holes = queryOne("SELECT COUNT(*) as c FROM holes").c;
   const comments = queryOne("SELECT COUNT(*) as c FROM comments").c;
   // 一次查询同时拿到 pid / timestamp / likes，节省 DB round-trip
-  const tr = queryOne("SELECT MIN(timestamp) as min, MAX(timestamp) as max, MAX(pid) as latest_pid FROM holes");
+  const tr = queryOne("SELECT (SELECT MIN(timestamp) FROM holes) as min, (SELECT MAX(timestamp) FROM holes) as max, (SELECT MAX(pid) FROM holes) as latest_pid");
   const avg = queryOne("SELECT AVG(likenum) as l, AVG(reply) as r FROM holes");
   const since = Math.floor(Date.now() / 1000) - 7 * 86400;
   const week = queryOne("SELECT COUNT(*) as c FROM holes WHERE timestamp >= ?", [since]).c;
@@ -848,23 +807,6 @@ function queryHot(days, limit, minLike, sort, offset = 0) {
   return queryAll(
     `SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE timestamp >= ? ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
     [since, limit, offset]
-  );
-}
-
-// sort: 'like' = 收藏量降序（默认）, 'time' = 发布时间最近；offset: 分页偏移
-function querySearch(keyword, limit, days, sort, offset = 0) {
-  const like = `%${keyword}%`;
-  const orderBy = sort === "time" ? "timestamp DESC, pid DESC" : "likenum DESC, pid DESC"; // 白名单取值，防注入
-  if (days) {
-    const since = Math.floor(Date.now() / 1000) - days * 86400;
-    return queryAll(
-      `SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE text LIKE ? AND timestamp >= ? ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-      [like, since, limit, offset]
-    );
-  }
-  return queryAll(
-    `SELECT pid, text, timestamp, likenum, reply, type, image_size, COALESCE(deleted,0) as deleted FROM holes WHERE text LIKE ? ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-    [like, limit, offset]
   );
 }
 
@@ -1136,7 +1078,15 @@ function enrichReport(content) {
 }
 
 // ==================== 路由处理 ====================
-function handleStats() { return { ...queryStats() }; }
+let statsSnapshot;
+let statsExpiresAt = 0;
+function handleStats() {
+  if (Date.now() >= statsExpiresAt) {
+    statsSnapshot = queryStats();
+    statsExpiresAt = Date.now() + 15_000;
+  }
+  return statsSnapshot;
+}
 
 function handleHot(query) {
   const days = validateInt(query.days, 1, MAX_DAYS, 7);
@@ -1166,21 +1116,10 @@ function handleSearch(query) {
   // 分页：优先读 page/page_size（新前端协议），兼容旧的 limit 参数
   const limit = validateInt(query.page_size || query.limit, 1, MAX_LIMIT, 50);
   const page = validateInt(query.page, 1, 999_999, 1);
-  const offset = (page - 1) * limit;
   const sort = query.sort === "time" ? "time" : "like";
   const days = query.days ? validateInt(query.days, 1, MAX_DAYS, null) : null;
-  // 与列表同条件的总数（供前端渲染页码分页器）
-  const like = `%${keyword}%`;
-  let total = 0;
-  if (days) {
-    const since = Math.floor(Date.now() / 1000) - days * 86400;
-    const row = queryOne("SELECT COUNT(*) as c FROM holes WHERE text LIKE ? AND timestamp >= ?", [like, since]);
-    total = row ? row.c : 0;
-  } else {
-    const row = queryOne("SELECT COUNT(*) as c FROM holes WHERE text LIKE ?", [like]);
-    total = row ? row.c : 0;
-  }
-  return { posts: querySearch(keyword, limit, days, sort, offset), page, page_size: limit, total };
+  const since = days ? Math.floor(Date.now() / 1000) - days * 86400 : null;
+  return runSearch(DB_PATH, { keyword, since, sort, page, limit });
 }
 
 function handleShow(query) {
@@ -1804,158 +1743,7 @@ function requireAuthOrGuest(req) {
   return requireAuth(req) || (isGuestEntry(req) ? "guest" : null);
 }
 
-// ==================== Agent 接入 ====================
-
-/** 生成 Agent API Token 明文：ath_<22位 base64url 随机> */
-function generateAgentToken() {
-  return "ath_" + crypto.randomBytes(16).toString("base64url").slice(0, 22);
-}
-
-/** Token 明文 → SHA-256 hash（只存 hash） */
-function hashAgentToken(token) {
-  return crypto.createHash("sha256").update(token).digest("hex");
-}
-
-/** UA → SHA-256 hash（绑定指纹用，不存原文） */
-function hashUserAgent(ua) {
-  const s = (ua || "").toString().trim().slice(0, 400);
-  return crypto.createHash("sha256").update(s).digest("hex");
-}
-
-/** 邀请码用户不开放 Agent 功能 */
-function canUseAgent(user_email) {
-  return !!(user_email && !user_email.startsWith("invite:"));
-}
-
-/** 判断邮箱是否为"当前站点允许的校内邮箱"。
- *  默认白名单：pku.edu.cn / stu.pku.edu.cn（北大本部 + 学生邮箱）。
- *  可通过环境变量 AGENT_CAMPUS_EMAIL_DOMAINS 追加（逗号分隔），追加的域名与默认白名单取并集。
- */
-const DEFAULT_CAMPUS_DOMAINS = ["pku.edu.cn", "stu.pku.edu.cn"];
-function isCampusEmail(user_email) {
-  if (!user_email) return false;
-  if (user_email.startsWith("invite:")) return false;
-  const extra = (process.env.AGENT_CAMPUS_EMAIL_DOMAINS || "")
-    .split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
-  const allowDomains = Array.from(new Set([...DEFAULT_CAMPUS_DOMAINS, ...extra]));
-  const at = user_email.lastIndexOf("@");
-  if (at < 0) return false;
-  const domain = user_email.slice(at + 1).toLowerCase();
-  return allowDomains.some((d) => domain === d || domain.endsWith("." + d));
-}
-
-/** 判断用户账号是否处于封禁状态（封禁用户的 Token 也应失效） */
-function isUserBanned(user_email) {
-  if (!user_email) return true;
-  try {
-    const row = queryOne("SELECT banned FROM users WHERE email = ?", [user_email]);
-    return !!(row && row.banned && row.banned > 0);
-  } catch (e) {
-    return false;
-  }
-}
-
-/**
- * Agent 接口 Bearer Token 鉴权
- * @returns {{email:string, tokenId:number, tokenHash:string}|null}
- */
-function authAgent(req) {
-  const auth = req.headers["authorization"] || "";
-  const m = auth.match(/^Bearer\s+(ath_\S+)$/i);
-  if (!m) return null;
-  const token = m[1];
-  const tokenHash = hashAgentToken(token);
-  const row = queryOne(
-    "SELECT id, user_email, revoked_at, bound_ip, bound_ua_hash, bound_at, expire_at FROM agent_tokens WHERE token_hash = ?",
-    [tokenHash]
-  );
-  if (!row) return null;
-  if (row.revoked_at > 0) return null;
-  if (!canUseAgent(row.user_email)) return null;
-  // 附加身份校验：封禁用户的 Token 一律不可用
-  if (isUserBanned(row.user_email)) return null;
-  // 附加身份校验：仅校内邮箱（若配置了白名单）才能使用 Agent，防止非校内用户通过邀请码绕过
-  if (!isCampusEmail(row.user_email)) return null;
-
-  const now = Math.floor(Date.now() / 1000);
-  // 过期机制：expire_at > 0 表示有过期时间；超过过期日则直接失效，降低泄露窗口
-  if (row.expire_at > 0 && now > row.expire_at) return null;
-
-  // 指纹绑定（IP + UA 哈希）：防止一个 Token 被传播给大量校外用户滥用
-  const ip = getClientIp(req);
-  const uaRaw = (req.headers["user-agent"] || "").toString();
-  const uaHash = hashUserAgent(uaRaw);
-  let boundIp = (row.bound_ip || "").toString();
-  let boundUa = (row.bound_ua_hash || "").toString();
-  let boundAt = row.bound_at || 0;
-
-  if (!boundIp && !boundUa) {
-    // 首次使用：建立指纹（记录 IP、UA 哈希与时间），并给一个 grace period 便于客户端预热
-    try {
-      db.prepare(
-        "UPDATE agent_tokens SET bound_ip = ?, bound_ua_hash = ?, bound_at = ? WHERE id = ?"
-      ).run(ip, uaHash, now, row.id);
-      boundIp = ip;
-      boundUa = uaHash;
-      boundAt = now;
-    } catch (e) { /* ignore */ }
-  } else {
-    // 已绑定：校验；但在缓冲期内仍允许绑定更新（兼容 npx 多次冷启动/本地切换网络的情况）
-    const graceUntil = (boundAt || now) + AGENT_FINGERPRINT_GRACE_MIN * 60;
-    const ipMatches = !boundIp || boundIp === ip;
-    const uaMatches = !boundUa || boundUa === uaHash;
-    if (now <= graceUntil) {
-      // 缓冲期：若 IP/UA 变化，则把最常见的那个"固定下来"——简单策略，用新值覆盖（保守不锁死）
-      if (!ipMatches || !uaMatches) {
-        try {
-          db.prepare(
-            "UPDATE agent_tokens SET bound_ip = ?, bound_ua_hash = ?, bound_at = ? WHERE id = ?"
-          ).run(ip, uaHash, Math.min(boundAt || now, now), row.id);
-        } catch (e) { /* ignore */ }
-      }
-    } else {
-      // 缓冲期之后：指纹必须匹配（二选一命中即可，宽松兼容 VPN/切换浏览器）
-      const anyMatch = ipMatches || uaMatches;
-      if (!anyMatch) {
-        // 可能被盗用：给管理员告警，但不直接在响应里泄露原因
-        try {
-          alertAdmin(
-            "warn",
-            "agent_fingerprint_mismatch",
-            `Agent Token 指纹不匹配（可能已传播）`,
-            `用户: ${row.user_email}\nTokenId: ${row.id}\n绑定IP: ${maskIp(boundIp)} / 绑定UA: ${shortHash(boundUa)}\n当前IP: ${maskIp(ip)} / 当前UA: ${shortHash(uaHash)}`,
-            ip
-          );
-        } catch (e) { /* ignore */ }
-        return null;
-      }
-    }
-  }
-
-  // 异步更新使用统计（不阻塞响应）
-  try {
-    db.prepare("UPDATE agent_tokens SET last_used_at = ?, call_count = call_count + 1 WHERE id = ?")
-      .run(now, row.id);
-  } catch (e) { /* ignore */ }
-  return { email: row.user_email, tokenId: row.id, tokenHash };
-}
-
-/** 轻量 IP 脱敏（显示前两段 + *.*），仅用于日志/告警 */
-function maskIp(ip) {
-  if (!ip) return "";
-  if (ip === "unknown" || ip === "::1" || ip === "127.0.0.1") return ip;
-  const parts = ip.split(".");
-  if (parts.length === 4) return `${parts[0]}.${parts[1]}.*.*`;
-  const v6 = ip.split(":");
-  if (v6.length >= 2) return `${v6[0]}:${v6[1]}::****`;
-  return ip.slice(0, 6) + "****";
-}
-
-/** hash 的短展示（用于告警快速比对） */
-function shortHash(h) {
-  if (!h) return "";
-  return h.toString().slice(0, 10) + "…";
-}
+// ==================== Agent 数据查询（全开放：免 Token、免登录，按 IP 限流） ====================
 
 /** 帖子列表字段精简（正文截断 140 字，省 Agent token） */
 function slimPost(p) {
@@ -2095,136 +1883,151 @@ function agentError(res, status, error, message) {
   agentJson(res, status, { ok: false, error, message, server_time: Math.floor(Date.now() / 1000) });
 }
 
-/** Agent Token 管理：列出当前用户的有效 Token（不含明文） */
-function handleAgentTokenList(email) {
-  const rows = queryAll(
-    "SELECT id, label, created_at, last_used_at, call_count, expire_at FROM agent_tokens WHERE user_email = ? AND revoked_at = 0 ORDER BY created_at DESC",
-    [email]
-  );
-  return { ok: true, tokens: rows };
-}
-
-/** Agent Token 管理：创建新 Token，返回明文一次 */
-function handleAgentTokenCreate(email, label, opts = {}) {
-  if (!canUseAgent(email)) throw new Error("此功能仅校园邮箱用户可用");
-  if (!isCampusEmail(email)) throw new Error("Agent 功能仅对校内邮箱开放");
-  if (isUserBanned(email)) throw new Error("当前账号受限，无法创建 Token");
-  const count = queryOne(
-    "SELECT COUNT(*) as c FROM agent_tokens WHERE user_email = ? AND revoked_at = 0", [email]
-  ).c;
-  if (count >= AGENT_MAX_TOKENS_PER_USER) {
-    throw new Error(`每个账号最多 ${AGENT_MAX_TOKENS_PER_USER} 个 Token`);
-  }
-  const cleanLabel = (label || "").trim().slice(0, 20);
-  const plain = generateAgentToken();
-  const hash = hashAgentToken(plain);
-  const now = Math.floor(Date.now() / 1000);
-  // 默认有效期：从创建日起 180 天。过期后自动失效，极大降低"传播出去的 Token 长期可用"的风险。
-  const defaultTtlDays = 180;
-  const ttlDays = Number.isFinite(opts.ttlDays) && opts.ttlDays > 0 ? Math.min(Math.floor(opts.ttlDays), defaultTtlDays) : defaultTtlDays;
-  const expireAt = now + ttlDays * 86400;
-  db.prepare(
-    "INSERT INTO agent_tokens (user_email, token_hash, label, created_at, expire_at) VALUES (?,?,?,?,?)"
-  ).run(email, hash, cleanLabel, now, expireAt);
-  return {
-    ok: true,
-    token: plain,
-    label: cleanLabel,
-    ttl_days: ttlDays,
-    expire_at: expireAt,
-    config_snippet: buildMcpConfig(plain),
-    ai_instruction: buildMcpAiInstruction(plain),
-  };
-}
-
-/** Agent Token 管理：撤销 */
-function handleAgentTokenRevoke(email, tokenId) {
-  const row = queryOne(
-    "SELECT id FROM agent_tokens WHERE id = ? AND user_email = ? AND revoked_at = 0",
-    [tokenId, email]
-  );
-  if (!row) throw new Error("Token 不存在或已撤销");
-  db.prepare("UPDATE agent_tokens SET revoked_at = ? WHERE id = ?")
-    .run(Math.floor(Date.now() / 1000), tokenId);
-  return { ok: true };
-}
-
-/** 生成 MCP 配置片段（站点地址取自 PUBLIC_BASE_URL，不硬编码 IP） */
-function buildMcpConfig(token) {
-  return {
-    mcpServers: {
-      autothole: {
-        command: "npx",
-        args: ["-y", "autothole-mcp"],
-        env: {
-          AUTOTREEHOLE_URL: PUBLIC_BASE_URL || "",
-          AUTOTREEHOLE_TOKEN: token,
-        },
+// ==================== MCP 端点（/mcp，全开放免鉴权，Streamable HTTP） ====================
+// 工具定义与 REST /api/agent/* 数据同源，复用上方 agent* 查询函数。
+const MCP_TOOLS = [
+  {
+    name: "get_latest_posts",
+    description: "获取北大树洞最新发布的帖子列表。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 30, default: 15, description: "返回数量（1-30，默认15）" },
       },
     },
-  };
+  },
+  {
+    name: "get_hot_posts",
+    description: "获取近期热帖（按收藏数降序排列）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        days: { type: "integer", minimum: 1, maximum: 14, default: 7, description: "回看天数（1-14，默认7）" },
+        limit: { type: "integer", minimum: 1, maximum: 30, default: 15, description: "返回数量（1-30，默认15）" },
+      },
+    },
+  },
+  {
+    name: "search_posts",
+    description: "按关键词搜索树洞帖子。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        keyword: { type: "string", description: "搜索关键词（必填，最长80字）" },
+        limit: { type: "integer", minimum: 1, maximum: 30, default: 15, description: "返回数量（1-30，默认15）" },
+      },
+      required: ["keyword"],
+    },
+  },
+  {
+    name: "get_post",
+    description: "查看指定帖子的全文与评论。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pid: { type: "integer", description: "帖子 ID（纯数字）" },
+      },
+      required: ["pid"],
+    },
+  },
+  {
+    name: "get_weekly_reports",
+    description: "列出所有树洞周报（每期含摘要与全文）。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "get_weekly_report",
+    description: "查看指定一期周报的全文。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        week_start: { type: "integer", description: "周报起始时间戳（秒），可从 get_weekly_reports 获取" },
+      },
+      required: ["week_start"],
+    },
+  },
+  {
+    name: "get_digest",
+    description: "获取自某时间点以来的树洞动态摘要（热帖+新帖+周报），用于模拟对树洞的全局记忆。可传 since 参数指定起始点，不传则默认最近3天。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        since: { type: "number", description: "起始点：≤365 视为天数（如 3 = 最近3天），>365 视为 Unix 时间戳（秒）" },
+      },
+    },
+  },
+];
+
+/** MCP 工具参数取值：默认值 + 区间收敛 */
+function mcpClampInt(value, min, max, fallback) {
+  const n = parseInt(value, 10);
+  return Math.min(Math.max(Number.isFinite(n) ? n : fallback, min), max);
 }
 
-/**
- * 生成 0 门槛的"对 AI 说的话"文本：精简版，AI 拿到即可自行完成配置。
- */
-function buildMcpAiInstruction(token) {
-  const baseUrl = PUBLIC_BASE_URL || "";
-  return (
-`帮我安装 autothole-mcp（北大树洞 MCP 服务），配置信息如下，请直接写入 MCP 配置文件并完成安装，无需再问我确认：
-
-${JSON.stringify(buildMcpConfig(token), null, 2)}
-
-安装后请重启/重载 MCP 服务，然后列出已注册的 autothole 工具确认成功。注意：Token 不要写到聊天记录或日志里，只放到配置文件的 env 字段中。`
-  );
-}
-
-// 新用户尝试注册时通知管理员（不受 alertAdmin 的 10 分钟节流影响，每次都发）
-async function notifyNewRegistrationAttempt(email, ip, route) {
-  const ts = new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" });
-  // 1) 入库（数据后台可见，节流由 alertAdmin 自带）
-  try {
-    if (db) {
-      db.prepare(
-        "INSERT INTO alert_logs (level, type, subject, detail, ip, notified, created_at) VALUES (?,?,?,?,?,?,?)"
-      ).run(
-        "info",
-        "new_registration_attempt",
-        `新用户尝试注册被拦截: ${email}`,
-        `邮箱: ${email}\nIP: ${ip}\n入口: ${route}\n时间: ${ts}`,
-        ip,
-        0,
-        Math.floor(Date.now() / 1000)
-      );
+/** MCP 工具调度：复用 agent* 查询函数（与 REST /api/agent/* 完全同源） */
+function mcpCallTool(name, args) {
+  switch (name) {
+    case "get_latest_posts":
+      return { posts: agentLatest(mcpClampInt(args.limit, 1, AGENT_LIST_LIMIT, 15)) };
+    case "get_hot_posts":
+      return { posts: agentHot(mcpClampInt(args.days, 1, 14, 7), mcpClampInt(args.limit, 1, AGENT_LIST_LIMIT, 15)) };
+    case "search_posts": {
+      const keyword = (args.keyword || "").toString().replace(/[\x00-\x1f\x7f]/g, "").trim();
+      if (!keyword) throw new Error("keyword 不能为空");
+      if (keyword.length > MAX_KEYWORD_LEN) throw new Error(`关键词最长 ${MAX_KEYWORD_LEN} 字`);
+      return { posts: agentSearch(keyword, mcpClampInt(args.limit, 1, AGENT_LIST_LIMIT, 15)) };
     }
-  } catch (e) { /* 入库失败不阻断 */ }
-  // 2) 直接发邮件给 SITE_OWNER_EMAIL（不走 alertAdmin 节流，确保每次都通知）
-  if (!SITE_OWNER_EMAIL || !MAIL_USER) {
-    console.log(`[notify] 缺少邮件配置，跳过通知: ${email}`);
+    case "get_post": {
+      const result = agentPost(parseInt(args.pid, 10));
+      if (!result) throw new Error("帖子不存在");
+      return result;
+    }
+    case "get_weekly_reports":
+      return { reports: agentWeeklyList() };
+    case "get_weekly_report": {
+      const row = agentWeeklyOne(parseInt(args.week_start, 10));
+      if (!row) throw new Error("周报不存在");
+      return row;
+    }
+    case "get_digest": {
+      let sinceTs = null;
+      if (args.since != null) {
+        const s = parseFloat(args.since);
+        sinceTs = s <= 365 ? Math.floor(Date.now() / 1000) - s * 86400 : Math.floor(s);
+      }
+      return agentDigest(sinceTs);
+    }
+    default:
+      throw new Error(`未知工具: ${name}`);
+  }
+}
+
+/** 处理 /mcp 请求：无状态 Streamable HTTP（每个请求独立 Server + Transport） */
+async function handleMcpRequest(req, res, ip) {
+  // GET（SSE 监听）/DELETE（会话终止）在无状态下不支持
+  if (req.method !== "POST") {
+    res.writeHead(405, { "Allow": "POST" });
+    res.end();
     return;
   }
-  const html = `<div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;max-width:520px;margin:0 auto;padding:32px 24px;background:#F5F5F7;border-radius:12px;">
-    <h2 style="color:#1D1D1F;font-size:18px;font-weight:600;margin-bottom:20px;">ℹ️ 有人尝试注册 AutoTreehole（新用户拦截）</h2>
-    <p style="color:#6E6E73;font-size:13px;line-height:1.7;margin-bottom:16px;">当前注册已暂停，有新用户输入了邮箱请求注册，请关注：</p>
-    <table style="width:100%;font-size:14px;color:#1D1D1F;line-height:1.8;margin-bottom:20px;">
-      <tr><td style="color:#86868B;width:90px;vertical-align:top;">尝试邮箱</td><td><b>${esc(email)}</b></td></tr>
-      <tr><td style="color:#86868B;vertical-align:top;">来源 IP</td><td>${esc(ip) || "未知"}</td></tr>
-      <tr><td style="color:#86868B;vertical-align:top;">触发入口</td><td>${esc(route)}</td></tr>
-      <tr><td style="color:#86868B;vertical-align:top;">时间</td><td>${ts}</td></tr>
-    </table>
-    <p style="color:#86868B;font-size:12px;margin-top:16px;">AutoTreehole · 自动通知 · 老用户和邀请码用户仍可正常登录</p>
-  </div>`;
-  try {
-    await getMailer().sendMail({
-      from: MAIL_FROM,
-      to: SITE_OWNER_EMAIL,
-      subject: `[注册暂停] 有人尝试注册: ${email}`,
-      html,
-    });
-    console.log(`[notify] 新注册尝试已通知站长: ${email}`);
-  } catch (e) {
-    console.error(`[notify] 通知站长失败: ${e.message}`);
-  }
+  await ensureDb();
+  if (!rateLimit(ip, false)) { sendError(res, 429, "请求过于频繁，每 IP 每分钟限 30 次"); return; }
+  const body = JSON.parse((await readBody(req)) || "null");
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  const server = new McpServer({ name: "autothole", version: "1.0.0" }, { capabilities: { tools: {} } });
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: MCP_TOOLS }));
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name, arguments: toolArgs } = request.params;
+    try {
+      const data = mcpCallTool(name, toolArgs || {});
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+    } catch (e) {
+      return { isError: true, content: [{ type: "text", text: `工具调用失败: ${e.message}` }] };
+    }
+  });
+  res.on("close", () => { transport.close(); server.close(); });
+  await server.connect(transport);
+  await transport.handleRequest(req, res, body);
 }
 
 // ==================== 认证 API ====================
@@ -3646,12 +3449,12 @@ function handleAdminUserUnban(body) {
 
 // ==================== 主服务 ====================
 const server = http.createServer(async (req, res) => {
-  // CORS 预检
+  // CORS 预检（MCP 客户端可能带自定义协议头）
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
       "Access-Control-Max-Age": "86400",
     });
     res.end();
@@ -3669,6 +3472,12 @@ const server = http.createServer(async (req, res) => {
     // 健康检查
     if (pathname === "/" || pathname === "/health") {
       sendJson(res, 200, { status: "ok", time: new Date().toISOString() });
+      return;
+    }
+
+    // MCP HTTP 直连端点：https://<站点>/mcp，全开放免鉴权，按 IP 限流
+    if (pathname === "/mcp") {
+      await handleMcpRequest(req, res, ip);
       return;
     }
 
@@ -3763,12 +3572,11 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 树洞周报（每周一自动生成，所有用户可读，只读缓存）
+    // 树洞周报（每周一自动生成，只读缓存，读类全开放免登录）
     if (route === "report/weekly") {
       if (req.method !== "GET") { sendError(res, 405, "Method Not Allowed"); return; }
       await ensureDb();
-      if (!requireAuthOrGuest(req)) { sendError(res, 401, "请先登录"); return; }
-      if (!rateLimit(ip, false, isGuestEntry(req))) { sendError(res, 429, "请求过于频繁"); return; }
+      if (!rateLimit(ip, false)) { sendError(res, 429, "请求过于频繁"); return; }
       sendJson(res, 200, handleWeeklyReport(query));
       return;
     }
@@ -3942,45 +3750,11 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // ==================== Agent 接入 ====================
-    // Token 管理（Cookie 鉴权，需登录）
-    if (route === "agent/token/list") {
+    // ==================== Agent 只读查询接口 ====================
+    // 2026-11-28 起全开放：不再要求个人 Token，按 IP 统一限流
+    if (route.startsWith("agent/")) {
       await ensureDb();
-      const email = requireAuth(req);
-      if (!email) { sendError(res, 401, "请先登录"); return; }
-      sendJson(res, 200, handleAgentTokenList(email));
-      return;
-    }
-    if (route === "agent/token/create") {
-      if (req.method !== "POST") { sendError(res, 405, "Method Not Allowed"); return; }
-      await ensureDb();
-      const email = requireAuth(req);
-      if (!email) { sendError(res, 401, "请先登录"); return; }
-      const body = JSON.parse((await readBody(req)) || "{}");
-      try {
-        sendJson(res, 200, handleAgentTokenCreate(email, body.label));
-      } catch (e) { sendError(res, 400, e.message); }
-      return;
-    }
-    if (route === "agent/token/revoke") {
-      if (req.method !== "POST") { sendError(res, 405, "Method Not Allowed"); return; }
-      await ensureDb();
-      const email = requireAuth(req);
-      if (!email) { sendError(res, 401, "请先登录"); return; }
-      const body = JSON.parse((await readBody(req)) || "{}");
-      try {
-        sendJson(res, 200, handleAgentTokenRevoke(email, parseInt(body.id, 10)));
-      } catch (e) { sendError(res, 400, e.message); }
-      return;
-    }
-
-    // Agent 只读查询接口（Bearer Token 鉴权，独立限流）
-    if (route.startsWith("agent/") && !route.startsWith("agent/token/")) {
-      await ensureDb();
-      const auth = authAgent(req);
-      if (!auth) { agentError(res, 401, "invalid_token", "Token 无效或已撤销"); return; }
-      if (!agentRateLimit(auth.tokenHash)) {
-        alertAdmin("warn", "rate_limit", "Agent 接口触发频率限制", `用户: ${auth.email}\n路由: /api/${route}`, ip);
+      if (!rateLimit(ip, false)) {
         agentError(res, 429, "rate_limited", "请求过于频繁，请稍后再试");
         return;
       }
@@ -4212,11 +3986,9 @@ const server = http.createServer(async (req, res) => {
     // 普通接口频率限制（访客密钥请求走独立共享桶，限额更高）
     if (!rateLimit(ip, false, isGuestEntry(req))) { sendError(res, 429, "请求过于频繁，每 IP 每分钟限 30 次"); return; }
 
-    // providers 等轻量接口不需要加载数据库，优先快速响应
-    // 内部隐藏入口 /findus/ 的访客密钥也可访问（前端需展示一致的模型列表）
+    // providers 等轻量接口不需要加载数据库，优先快速响应（全开放，读类免登录）
     if (route === "providers") {
       await ensureDb();
-      if (!requireAuthOrGuest(req)) { sendError(res, 401, "请先登录"); return; }
       sendJson(res, 200, handleProviders());
       return;
     }
@@ -4224,7 +3996,6 @@ const server = http.createServer(async (req, res) => {
     // 图片代理（用树洞 Token 抓取图片，流式返回给前端）
     if (route === "image") {
       await ensureDb();
-      if (!requireAuthOrGuest(req)) { sendError(res, 401, "请先登录"); return; }
       const pid = parseInt(query.pid, 10);
       const idx = parseInt(query.idx, 10) || 0;
       if (!pid || pid < 1) { sendError(res, 400, "无效的 pid"); return; }
@@ -4257,15 +4028,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     await ensureDb();
-    // 数据接口（stats/hot/search/show/trend）需登录 + 承诺，防匿名爬取帖子内容
-    // （内部隐藏入口 /findus/ 的访客密钥也可只读访问，不写任何用户数据）
-    if (!requireAuthOrGuest(req)) { sendError(res, 401, "请先登录"); return; }
+    // 数据接口（stats/hot/search/show/trend）：读类全开放（2026-11-28），免登录，
+    // 上方统一按 IP 限流（30 次/分钟）防匿名滥用；写操作与 AI/邮件接口仍要求登录
 
     let result;
     switch (route) {
       case "stats":     result = handleStats(); break;
       case "hot":       result = handleHot(query); break;
-      case "search":    result = handleSearch(query); break;
+      case "search":    result = await handleSearch(query); break;
       case "show":      result = handleShow(query); break;
       case "trend":     result = handleTrend(query); break;
       default:          sendError(res, 404, `未知路由: /api/${route}`); return;
@@ -4283,72 +4053,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// ==================== Token 过期告警（≤5天提醒，≤1天紧急通知） ====================
-const TOKEN_WARN_DAYS = 5;     // 常规告警阈值：剩余≤5天
-const TOKEN_CRITICAL_DAYS = 1; // 紧急告警阈值：剩余≤1天
-let tokenWarnSent = false;     // 常规告警去重（同一过期周期仅发一次）
-let tokenCriticalSent = false; // 紧急告警去重（同一过期周期仅发一次）
-
-async function checkTokenAndWarn() {
-  if (!PKU_TOKEN || !SITE_OWNER_EMAIL) return;
-  const days = tokenDaysLeft(PKU_TOKEN);
-  if (days === null) return;
-  if (days > TOKEN_WARN_DAYS) {
-    // Token 恢复健康（更新后剩余>5天），重置两个标记，便于下次到期再发
-    tokenWarnSent = false;
-    tokenCriticalSent = false;
-    return;
-  }
-
-  // —— 常规告警（≤5天） ——
-  if (!tokenWarnSent) {
-    tokenWarnSent = true;
-    try {
-      await getMailer().sendMail({
-        from: MAIL_FROM,
-        to: SITE_OWNER_EMAIL,
-        subject: `【提醒】AutoTreehole Token 将在 ${Math.ceil(days)} 天后过期`,
-        html: `<div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;max-width:520px;margin:0 auto;padding:32px 24px;background:#F5F5F7;border-radius:12px;">
-          <h2 style="color:#FF9500;font-size:18px;font-weight:600;margin-bottom:20px;">⚠️ 树洞 Token 即将过期</h2>
-          <div style="background:#fff;border-radius:8px;padding:20px 24px;color:#1D1D1F;font-size:14px;line-height:1.8;">
-            <p>当前 Token 剩余有效时间约 <strong>${Math.ceil(days)} 天</strong>（约 ${Math.ceil(days*24)} 小时）。</p>
-            <p>过期后爬虫将无法抓取新帖、图片代理将失效。请尽快登录树洞刷新 Token，并更新服务器 <code style="background:#f5f5f7;padding:2px 6px;border-radius:3px;">.env</code> 中的 <code style="background:#f5f5f7;padding:2px 6px;border-radius:3px;">PKU_TOKEN</code> 与 <code style="background:#f5f5f7;padding:2px 6px;border-radius:3px;">PKU_UUID</code>，然后重启 PM2：<code style="background:#f5f5f7;padding:2px 6px;border-radius:3px;">pm2 restart treehole-api --update-env</code>。</p>
-            <p style="color:#86868B;font-size:12px;margin-top:16px;margin-bottom:0;">此邮件由 AutoTreehole 系统自动发送，每过期周期仅发送一次。</p>
-          </div>
-        </div>`,
-      });
-      console.log(`[token-warn] 已发送 Token 常规告警邮件（剩余 ${Math.ceil(days)} 天）`);
-    } catch (e) {
-      console.error(`[token-warn] 常规告警邮件发送失败: ${e.message}`);
-      tokenWarnSent = false; // 发送失败则允许下次重试
-    }
-  }
-
-  // —— 紧急告警（≤1天） ——
-  // 独立于常规告警：剩余≤1天时触发更高级别告警，记录到安全告警面板并发邮件
-  if (days <= TOKEN_CRITICAL_DAYS && !tokenCriticalSent) {
-    tokenCriticalSent = true;
-    const hoursLeft = Math.max(0, Math.ceil(days * 24));
-    // alertAdmin 会同时：1) 入库 alert_logs（数据后台"安全告警"面板可见） 2) 发送告警邮件
-    // tokenCriticalSent 保证每过期周期只调用一次，不会被 alertAdmin 的 10 分钟节流拦截
-    alertAdmin("error", "token_critical",
-      `【紧急·最后${hoursLeft}小时】Token 即将失效，爬虫面临停摆`,
-      `当前 Token 剩余约 ${Math.round(days * 10) / 10} 天（${hoursLeft} 小时）。\n` +
-      `一旦过期：爬虫立即停止抓取、图片代理失效、周报/订阅连锁中断。\n\n` +
-      `立即操作：\n` +
-      `1. 登录 https://pkuhelper.pku.edu.cn\n` +
-      `2. F12 → Application → Cookies → 复制 pku_token\n` +
-      `3. F12 → Network → 任意请求 Headers → 复制 uuid\n` +
-      `4. SSH 到服务器，更新 /opt/treehole/.env 中的 PKU_TOKEN / PKU_UUID\n` +
-      `5. 执行 pm2 restart treehole-api --update-env`,
-      "127.0.0.1");
-    console.log(`[token-critical] 已触发 Token 紧急告警（剩余 ${hoursLeft} 小时）`);
-  }
-}
-
-// 启动后 30 秒检查一次，之后每 1 小时检查一次（紧急阶段需更及时发现）
-setTimeout(checkTokenAndWarn, 30_000);
-setInterval(checkTokenAndWarn, 3600_000);
+// 树洞凭证状态和到期通知由爬虫监控负责。
 
 // ==================== 关键词订阅扫描定时器 ====================
 // 启动后 60 秒首次扫描（首次仅设水位线不补推），之后每 2 分钟扫描一次
