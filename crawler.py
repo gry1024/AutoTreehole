@@ -3,6 +3,7 @@
 
 import base64
 import json
+import math
 import os
 import random
 import sqlite3
@@ -44,11 +45,15 @@ HEALTH_PATH = Path(DB_PATH).resolve().with_name(".crawler-health.json")
 BASE = "https://treehole.pku.edu.cn/api/"
 PAGE_SIZE = 25
 COMMENT_PAGE_SIZE = 15
-# 每轮维护阶段最多同步的评论页数（积压期提升吞吐，静默机制兜底风控）
 COMMENT_PAGES_PER_ROUND = 3
 ROUND_SLEEP = 60
 REFRESH_PAGES = 10
 REFRESH_SLEEP = 2.5
+REQUESTS_PER_MINUTE = 5
+DAILY_REQUESTS_PER_MINUTE = 3
+FOLLOW_LIKES = 20
+HOT_LIKES = 50
+DAY = 86400
 DAILY_REFRESH_TARGET = 5000
 DAILY_REFRESH_MAX_SEC = 90 * 60
 HARD_TIMEOUT = 30
@@ -91,20 +96,24 @@ class CrawlError(Exception):
 def retry_after_seconds(value):
     try:
         return max(0, int(value))
-    except ValueError:
+    except (TypeError, ValueError):
         try:
-            return max(0, int(parsedate_to_datetime(value).timestamp() - time.time()))
+            return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
         except (ValueError, TypeError, OverflowError):
             return 0
 
 
-def _do_request(path, params, credentials):
+def check_credentials(credentials):
     token, uuid = credentials
     if not token or not uuid:
         raise CrawlError("auth", "缺少 PKU_TOKEN / PKU_UUID")
     expiry = token_expiry(token)
     if expiry is not None and expiry <= time.time():
         raise CrawlError("expired", "PKU Token 已到期")
+
+
+def _do_request(path, params, credentials):
+    token, uuid = credentials
     headers = {
         "authorization": "Bearer " + token,
         "uuid": uuid,
@@ -119,39 +128,104 @@ def _do_request(path, params, credentials):
         raise CrawlError("upstream", f"{path.split('/')[0]} {type(exc).__name__}") from None
     endpoint = path.split("/")[0]
     status = response.status_code
+    delay = retry_after_seconds(response.headers.get("Retry-After", ""))
     if status == 429:
-        delay = retry_after_seconds(response.headers.get("Retry-After", ""))
         raise CrawlError("rate_limited", f"{endpoint} HTTP 429", delay)
     if status in (401, 403):
-        raise CrawlError("auth", f"{endpoint} HTTP {status}")
+        raise CrawlError("auth", f"{endpoint} HTTP {status}", delay)
     if status != 200:
-        raise CrawlError("upstream", f"{endpoint} HTTP {status}")
+        kind = "missing" if endpoint == "pku" and status in (404, 410) else "upstream"
+        raise CrawlError(kind, f"{endpoint} HTTP {status}", delay)
     try:
         payload = response.json()
     except ValueError:
         raise CrawlError("upstream", f"{endpoint} 返回非 JSON 响应") from None
     if not isinstance(payload, dict):
         raise CrawlError("upstream", f"{endpoint} 响应结构异常")
-    if payload.get("success") is not True:
+    if payload.get("success", payload.get("code") == 20000) is not True:
         code = payload.get("code")
         code = code if isinstance(code, int) else None
         if code == 40008:
-            raise CrawlError("verification", f"{endpoint} code=40008，等待上游令牌验证状态恢复")
+            raise CrawlError("verification", f"{endpoint} code=40008，等待上游令牌验证状态恢复", delay)
+        if endpoint == "pku_comment_v3" and code == 40001 and not delay:
+            raise CrawlError("comments_auth", "评论接口拒绝读取，暂停评论同步")
         kind = "auth" if code in AUTH_CODES else "upstream"
-        raise CrawlError(kind, f"{endpoint} code={code}")
+        raise CrawlError(kind, f"{endpoint} code={code}", delay)
     data = payload.get("data")
-    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
-        raise CrawlError("upstream", f"{endpoint} 分页结构异常")
+    if not isinstance(data, dict):
+        raise CrawlError("upstream", f"{endpoint} 数据结构异常")
     return data
 
 
-def api_get(path, params, credentials):
+def reserve_request(conn, background, is_comment):
+    """主任务和每日任务共用滑动窗口。网络等待期间不持有数据库写锁。"""
+    while True:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            ready, paused, reason, comment_resume = conn.execute(
+                "SELECT ready_at, paused_until, reason, comment_resume FROM crawler_request_gate WHERE id=1"
+            ).fetchone()
+            if paused > now:
+                raise CrawlError(reason, "等待上游冷却", math.ceil(paused - now))
+            if is_comment and comment_resume > now:
+                raise CrawlError("comments_auth", "等待评论接口冷却")
+            count, oldest, daily_count, daily_oldest = conn.execute(
+                """SELECT COUNT(*), MIN(started), SUM(background), MIN(CASE WHEN background THEN started END)
+                   FROM crawler_request_window WHERE started > ?""",
+                (now - 60,),
+            ).fetchone()
+            window_at = oldest + 60 if count >= REQUESTS_PER_MINUTE else now
+            if background and (daily_count or 0) >= DAILY_REQUESTS_PER_MINUTE:
+                window_at = max(window_at, daily_oldest + 60)
+            if max(ready, window_at) <= now:
+                conn.execute("DELETE FROM crawler_request_window WHERE started <= ?", (now - 60,))
+                conn.execute("INSERT INTO crawler_request_window(started,background) VALUES (?,?)", (now, background))
+                # 进程意外退出时，租约在请求硬超时后自动释放。
+                lease_until = now + HARD_TIMEOUT + REFRESH_SLEEP
+                conn.execute("UPDATE crawler_request_gate SET ready_at=? WHERE id=1", (lease_until,))
+                return lease_until
+        time.sleep(max(window_at - now, min(ready - now, REFRESH_SLEEP)))
+
+
+def api_get(conn, path, params, credentials, *, background=False):
+    check_credentials(credentials)
+    lease_until = reserve_request(conn, background, path.startswith("pku_comment_v3/"))
+    cooldown = 0
+    reason = ""
     try:
         return _executor.submit(_do_request, path, params, credentials).result(timeout=HARD_TIMEOUT)
+    except CrawlError as exc:
+        reason = exc.status
+        cooldown = max(exc.retry_after, CREDENTIAL_RETRY.get(reason, 0),
+                       ROUND_SLEEP if reason == "rate_limited" else 0)
+        raise
     except FuturesTimeoutError:
         # 线程无法强制中止。退出整个进程，由 systemd 重建网络连接和执行线程。
         print(f"[net] 请求超过 {HARD_TIMEOUT}s，退出等待服务管理器恢复", flush=True)
         os._exit(75)
+    finally:
+        now = time.time()
+        with conn:
+            until = now + cooldown if cooldown else 0
+            conn.execute("""
+                UPDATE crawler_request_gate SET
+                    ready_at=CASE WHEN ready_at=? THEN ? ELSE ready_at END,
+                    reason=CASE WHEN ? > paused_until THEN ? ELSE reason END,
+                    paused_until=MAX(paused_until, ?), comment_resume=MAX(comment_resume, ?) WHERE id=1
+            """, (lease_until, now + REFRESH_SLEEP, until, reason, until,
+                  now + CREDENTIAL_RETRY["auth"] if reason == "comments_auth" else 0))
+
+
+def revisit_time(likes, published, observed):
+    if likes < FOLLOW_LIKES:
+        return None
+    recent = observed - published < 7 * DAY
+    if likes >= HOT_LIKES:
+        interval = 6 * 3600 if recent else 3 * DAY
+    else:
+        interval = DAY if recent else 7 * DAY
+    return observed + interval
 
 
 def db_connect() -> sqlite3.Connection:
@@ -177,11 +251,23 @@ def db_connect() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute("BEGIN IMMEDIATE")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(holes)")}
     if "updated_at" not in columns:
         conn.execute("ALTER TABLE holes ADD COLUMN updated_at INTEGER")
     if "deleted" not in columns:
         conn.execute("ALTER TABLE holes ADD COLUMN deleted INTEGER DEFAULT 0")
+    if "revisit_at" not in columns:
+        conn.execute("ALTER TABLE holes ADD COLUMN revisit_at INTEGER")
+        now = int(time.time())
+        rows = conn.execute("""
+            SELECT pid, likenum, COALESCE(timestamp,0), COALESCE(updated_at,crawled_at,0)
+            FROM holes WHERE likenum >= ? AND COALESCE(deleted,0)=0
+        """, (FOLLOW_LIKES,)).fetchall()
+        conn.executemany("UPDATE holes SET revisit_at=? WHERE pid=?", (
+            (max(now, revisit_time(likes, published, seen)), pid)
+            for pid, likes, published, seen in rows
+        ))
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS comments (
@@ -201,6 +287,8 @@ def db_connect() -> sqlite3.Connection:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_comments_pid ON comments(pid)")
     conn.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_holes_revisit
+            ON holes(revisit_at, likenum DESC, pid DESC) WHERE revisit_at IS NOT NULL;
         CREATE TABLE IF NOT EXISTS crawler_comment_sync (
             pid INTEGER PRIMARY KEY,
             expected_reply INTEGER NOT NULL,
@@ -209,7 +297,28 @@ def db_connect() -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_crawler_comment_due
             ON crawler_comment_sync(retry_at, pid) WHERE next_page > 0;
+        CREATE TABLE IF NOT EXISTS crawler_request_gate (
+            id INTEGER PRIMARY KEY, ready_at REAL NOT NULL DEFAULT 0,
+            paused_until REAL NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
+            comment_resume REAL NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO crawler_request_gate(id) VALUES (1);
+        CREATE TABLE IF NOT EXISTS crawler_request_window (started REAL NOT NULL, background INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS crawler_refresh_progress (
+            id INTEGER PRIMARY KEY, daily_page INTEGER NOT NULL DEFAULT 1,
+            recent_page INTEGER NOT NULL DEFAULT 2, try_revisit INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT OR IGNORE INTO crawler_refresh_progress(id) VALUES (1);
     """)
+    conn.execute("BEGIN IMMEDIATE")
+    if "last_synced_page" not in {row[1] for row in conn.execute("PRAGMA table_info(crawler_comment_sync)")}:
+        conn.execute("ALTER TABLE crawler_comment_sync ADD COLUMN last_synced_page INTEGER NOT NULL DEFAULT 0")
+        # 只为已有完成标记、且本地数量吻合的旧任务恢复末页位置。
+        conn.execute("""
+            UPDATE crawler_comment_sync SET last_synced_page=(expected_reply + ? - 1) / ?
+            WHERE next_page=0 AND expected_reply>0
+              AND expected_reply=(SELECT COUNT(*) FROM comments WHERE comments.pid=crawler_comment_sync.pid)
+        """, (COMMENT_PAGE_SIZE, COMMENT_PAGE_SIZE))
     conn.commit()
     return conn
 
@@ -219,34 +328,17 @@ def db_max_pid(conn: sqlite3.Connection) -> int:
     return row[0] or 0
 
 
-def db_insert(conn: sqlite3.Connection, h: dict) -> bool:
-    """插入一条树洞；pid 重复则忽略。返回是否为新插入。"""
-    cur = conn.execute(
+def save_comment(conn, c):
+    conn.execute(
         """
-        INSERT OR IGNORE INTO holes
-        (pid, text, type, timestamp, reply, likenum, extra, anonymous, tag, image_size, raw, crawled_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-        """,
-        (
-            h.get("pid"), h.get("text"), h.get("type"), h.get("timestamp"),
-            h.get("reply"), h.get("likenum"), h.get("extra"), h.get("anonymous"),
-            json.dumps(h.get("tag"), ensure_ascii=False) if h.get("tag") is not None else None,
-            json.dumps(h.get("image_size"), ensure_ascii=False) if h.get("image_size") else None,
-            json.dumps(h, ensure_ascii=False),
-            int(time.time()),
-        ),
-    )
-    is_new = cur.rowcount > 0
-    return is_new
-
-
-def db_insert_comment(conn: sqlite3.Connection, c: dict) -> bool:
-    """插入一条评论；cid 重复则忽略。返回是否为新插入。"""
-    cur = conn.execute(
-        """
-        INSERT OR IGNORE INTO comments
+        INSERT INTO comments
         (cid, pid, text, timestamp, name, comment_id, quote, mention, tag, raw, crawled_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(cid) DO UPDATE SET
+            text=excluded.text, timestamp=excluded.timestamp, name=excluded.name,
+            comment_id=excluded.comment_id, quote=excluded.quote, mention=excluded.mention,
+            tag=excluded.tag, raw=excluded.raw
+        WHERE comments.pid=excluded.pid AND comments.raw IS NOT excluded.raw
         """,
         (
             c.get("cid"), c.get("pid"), c.get("text"), c.get("timestamp"),
@@ -258,128 +350,235 @@ def db_insert_comment(conn: sqlite3.Connection, c: dict) -> bool:
             int(time.time()),
         ),
     )
-    return cur.rowcount > 0
 
 
-def valid_posts(data):
-    posts = data["data"]
-    if any(not isinstance(h, dict) or type(h.get("pid")) is not int or h["pid"] <= 0
-           for h in posts):
-        raise CrawlError("upstream", "帖子列表包含无效 pid")
+def validate_post(post):
+    if (not isinstance(post, dict) or not isinstance(post.get("text"), str)
+            or any(type(post.get(k)) is not int or post[k] < minimum
+                   for k, minimum in (("pid", 1), ("timestamp", 1), ("reply", 0), ("likenum", 0)))):
+        raise CrawlError("upstream", "帖子编号、正文、时间或计数无效")
+
+
+def page_items(data, page):
+    items = data.get("data")
+    last_page = data.get("last_page")
+    total = data.get("total")
+    if not isinstance(items, list) or data.get("current_page", page) != page:
+        raise CrawlError("upstream", "分页结构异常")
+    if any(n is not None and (type(n) is not int or n < 0) for n in (last_page, total)):
+        raise CrawlError("upstream", "分页总数无效")
+    if items:
+        if (total is not None and len(items) > total) or (last_page is not None and page > last_page):
+            raise CrawlError("upstream", "分页范围与内容不符")
+    elif (last_page is not None and page < last_page) or (total and page <= (last_page or 1)):
+        raise CrawlError("upstream", "分页中断")
+    return items
+
+
+def valid_posts(data, page):
+    posts = page_items(data, page)
+    for post in posts:
+        validate_post(post)
     return posts
 
 
-def sync_post(conn, post):
-    """更新帖子和待同步评论，提交由调用方按页或按批控制。"""
-    pid = post["pid"]
-    db_insert(conn, post)
-    reply = post.get("reply")
-    conn.execute("""
-        UPDATE holes SET likenum=?, reply=COALESCE(?, reply), updated_at=?, deleted=0
-        WHERE pid=?
-    """, (post.get("likenum"), reply, int(time.time()), pid))
-    if type(reply) is not int or reply < 0:
+def sync_post(conn, post, *, revisit=False, observed_at=None):
+    """保存本次观察值，并在同一事务内安排下次回访和评论页。"""
+    now = int(time.time()) if observed_at is None else observed_at
+    pid, reply, likes = post["pid"], post["reply"], post["likenum"]
+    updated = conn.execute("""
+        INSERT INTO holes
+            (pid,text,type,timestamp,reply,likenum,extra,anonymous,tag,image_size,raw,crawled_at,updated_at,revisit_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(pid) DO UPDATE SET
+            text=excluded.text, type=COALESCE(excluded.type,holes.type), timestamp=excluded.timestamp,
+            reply=excluded.reply, likenum=excluded.likenum, extra=COALESCE(excluded.extra,holes.extra),
+            anonymous=COALESCE(excluded.anonymous,holes.anonymous),
+            tag=CASE WHEN ? THEN excluded.tag ELSE holes.tag END,
+            image_size=CASE WHEN ? THEN excluded.image_size ELSE holes.image_size END,
+            raw=excluded.raw, updated_at=excluded.updated_at, deleted=0, revisit_at=excluded.revisit_at
+        WHERE COALESCE(holes.updated_at,holes.crawled_at,0) <= excluded.updated_at
+    """, (pid, post["text"], post.get("type"), post["timestamp"], reply, likes, post.get("extra"),
+          post.get("anonymous"), json.dumps(post["tag"], ensure_ascii=False) if post.get("tag") is not None else None,
+          json.dumps(post["image_size"]) if post.get("image_size") else None, json.dumps(post, ensure_ascii=False),
+          now, now, revisit_time(likes, post["timestamp"], now), "tag" in post, "image_size" in post))
+    if updated.rowcount == 0:
         return
     conn.execute("""
-        INSERT INTO crawler_comment_sync(pid, expected_reply, next_page)
-        VALUES (?, ?, ?)
+        INSERT INTO crawler_comment_sync(pid, expected_reply, next_page, retry_at)
+        VALUES (?, ?, ?, ?)
         ON CONFLICT(pid) DO UPDATE SET
-            expected_reply=excluded.expected_reply, next_page=excluded.next_page, retry_at=0
-        WHERE expected_reply <> excluded.expected_reply
-    """, (pid, reply, int(reply > 0)))
+            expected_reply=excluded.expected_reply,
+            next_page=CASE
+                WHEN excluded.expected_reply=0 THEN 0
+                WHEN expected_reply>excluded.expected_reply THEN 1
+                WHEN next_page>0 THEN next_page
+                ELSE MAX(1,last_synced_page) END,
+            retry_at=CASE WHEN next_page>0 THEN retry_at ELSE excluded.retry_at END,
+            last_synced_page=CASE WHEN expected_reply>excluded.expected_reply THEN 0 ELSE last_synced_page END
+        WHERE expected_reply<>excluded.expected_reply OR (? AND next_page=0 AND expected_reply>0)
+    """, (pid, reply, int(reply > 0), now, revisit))
 
 
 def discover(conn, credentials, progress):
     """从首页翻到数据库水位。只有完整覆盖后才提交新帖，失败时下轮重试。"""
     watermark = db_max_pid(conn)
-    unseen = {}
+    observed = {}
     newest = None
     oldest = None
     page = 1
     while True:
-        data = api_get("pku_hole", {"page": page, "limit": PAGE_SIZE}, credentials)
-        posts = valid_posts(data)
+        data = api_get(conn, "pku_hole", {"page": page, "limit": PAGE_SIZE}, credentials)
+        posts = valid_posts(data, page)
+        if watermark and not posts and (page == 1 or data.get("last_page") is None):
+            raise CrawlError("upstream", "帖子列表意外为空，保留原水位")
         if page == 1:
             newest = max((post["pid"] for post in posts), default=None)
-        if posts:
-            oldest_on_page = min(post["pid"] for post in posts)
+        elif posts and all(post["pid"] in observed for post in posts):
+            raise CrawlError("upstream", "帖子分页重复")
+        chronological = [p["pid"] for p in posts if not p.get("is_top")]
+        if chronological:
+            oldest_on_page = min(chronological)
             if oldest is not None and oldest_on_page >= oldest:
                 raise CrawlError("upstream", "帖子分页没有向历史推进")
             oldest = oldest_on_page
-        unseen.update((post["pid"], post) for post in posts if post["pid"] > watermark)
-        if not watermark or not posts or oldest <= watermark:
+        observed_at = int(time.time())
+        for post in posts:
+            observed[post["pid"]] = (post, observed_at)
+        if not watermark or not posts or (oldest is not None and oldest <= watermark):
             break
         last_page = data.get("last_page")
         if type(last_page) is int and page >= last_page:
             break
         progress("syncing", f"追赶新帖，第 {page} 页", upstream_pid=newest)
         page += 1
-        time.sleep(REFRESH_SLEEP)
 
     with conn:
-        for post in unseen.values():
-            sync_post(conn, post)
-    if unseen:
-        print(f"[discover] 入库 {len(unseen)} 条新帖，最新 pid={newest}", flush=True)
+        for post, observed_at in observed.values():
+            sync_post(conn, post, observed_at=observed_at)
+    new_count = sum(pid > watermark for pid in observed)
+    if new_count:
+        print(f"[discover] 入库 {new_count} 条新帖，最新 pid={newest}", flush=True)
     return newest
 
 
-def refresh_page(conn, credentials, page):
-    posts = valid_posts(api_get("pku_hole", {"page": page, "limit": PAGE_SIZE}, credentials))
-    lower, upper = conn.execute("SELECT MIN(pid), MAX(pid) FROM holes").fetchone()
+def refresh_page(conn, credentials, page, *, background=False):
+    data = api_get(conn, "pku_hole", {"page": page, "limit": PAGE_SIZE}, credentials, background=background)
+    posts = valid_posts(data, page)
+    observed_at = int(time.time())
+    lower, upper = conn.execute("SELECT (SELECT MIN(pid) FROM holes), (SELECT MAX(pid) FROM holes)").fetchone()
     if lower is None:
         return bool(posts)
     with conn:
         for post in posts:
             if lower <= post["pid"] <= upper:
-                sync_post(conn, post)
+                sync_post(conn, post, observed_at=observed_at)
     return bool(posts)
 
 
-def sync_comment_page(conn, credentials):
-    """同步一页待处理的评论。
-    返回 True=本页成功；False=无到期任务或任务级失败已延后；
-    "defer"=评论接口被上游凭证类错误拒绝（风控窗口），任务已延后，由主循环评估静默。
-    """
+def refresh_due_post(conn, credentials):
     job = conn.execute("""
+        SELECT pid, revisit_at FROM holes
+        WHERE revisit_at <= ? AND COALESCE(deleted,0)=0
+        ORDER BY revisit_at, likenum DESC, pid DESC LIMIT 1
+    """, (int(time.time()),)).fetchone()
+    if job is None:
+        return False
+    pid, due = job
+    try:
+        post = api_get(conn, f"pku/{pid}", {}, credentials)
+        validate_post(post)
+        if post["pid"] != pid:
+            raise CrawlError("upstream", "详情返回的洞号与请求不符")
+    except CrawlError as exc:
+        if exc.status not in ("auth", "missing", "upstream") or exc.retry_after:
+            raise
+        wait = 7 * DAY if exc.status == "missing" else 3600
+        with conn:
+            conn.execute("UPDATE holes SET revisit_at=? WHERE pid=? AND revisit_at=?",
+                         (int(time.time()) + wait, pid, due))
+        print(f"[revisit] pid={pid} 延后重试，{exc}", flush=True)
+        if exc.status == "auth":
+            raise
+        return True  # 本轮已用掉一次维护请求
+    with conn:
+        sync_post(conn, post, revisit=True)
+    return True
+
+
+def comment_page_data(data, pid, page):
+    comments = page_items(data, page)
+    seen = set()
+    for c in comments:
+        if (not isinstance(c, dict) or type(c.get("cid")) is not int or c["cid"] <= 0
+                or c["cid"] in seen or c.get("pid", pid) != pid or not isinstance(c.get("text"), str)
+                or type(c.get("timestamp")) is not int or c["timestamp"] <= 0):
+            raise CrawlError("upstream", "评论洞号、编号、正文或时间异常")
+        seen.add(c["cid"])
+    total = data.get("total")
+    last_page = data.get("last_page")
+    if last_page is None:
+        size = data.get("per_page", COMMENT_PAGE_SIZE)
+        if type(size) is not int or size <= 0:
+            raise CrawlError("upstream", "评论分页大小无效")
+        if total is None:
+            last_page = page + int(len(comments) == size)
+        else:
+            last_page = max(1, (total + size - 1) // size)
+    if not comments and page < last_page:
+        raise CrawlError("upstream", "评论分页中断")
+    return comments, last_page, total
+
+
+def sync_comment_page(conn, credentials, *, prefer_followed=False):
+    due = int(time.time())
+    if conn.execute("SELECT comment_resume FROM crawler_request_gate WHERE id=1").fetchone()[0] > due:
+        return False
+    sql = """
         SELECT pid, expected_reply, next_page FROM crawler_comment_sync
         WHERE next_page > 0 AND retry_at <= ?
-        ORDER BY retry_at, pid DESC LIMIT 1
-    """, (int(time.time()),)).fetchone()
+    """
+    order = " ORDER BY retry_at, pid DESC LIMIT 1"
+    job = None
+    if prefer_followed:
+        job = conn.execute(sql + " AND pid IN (SELECT pid FROM holes WHERE revisit_at IS NOT NULL)" + order,
+                           (due,)).fetchone()
+    if job is None:
+        job = conn.execute(sql + order, (due,)).fetchone()
     if job is None:
         return False
     pid, reply, page = job
     try:
-        data = api_get(f"pku_comment_v3/{pid}",
+        data = api_get(conn, f"pku_comment_v3/{pid}",
                        {"page": page, "limit": COMMENT_PAGE_SIZE, "sort": "asc"}, credentials)
-        comments = data["data"]
-        last_page = data.get("last_page", page)
-        if type(last_page) is not int or any(
-            not isinstance(comment, dict) or type(comment.get("cid")) is not int
-            or comment["cid"] <= 0 or comment.get("pid", pid) != pid for comment in comments
-        ):
-            raise CrawlError("upstream", "评论分页结构异常")
+        comments, last_page, total = comment_page_data(data, pid, page)
     except CrawlError as exc:
-        if exc.status == "rate_limited" or exc.status == "expired":
-            raise  # 全局限流 / Token 过期：仍交给主循环统一退避
-        # auth/verification/upstream：只延后当前任务，不暂停整个流水线，
-        # 新帖发现与其他评论任务继续推进（修复 40001 风控窗口拖垮全局的问题）。
+        if exc.status not in ("auth", "comments_auth", "upstream") or exc.retry_after:
+            raise
         with conn:
             conn.execute("""
                 UPDATE crawler_comment_sync SET retry_at=?
                 WHERE pid=? AND expected_reply=? AND next_page=?
-            """, (int(time.time()) + 900, pid, reply, page))
+            """, (int(time.time()) + (3600 if exc.status in ("auth", "comments_auth") else 900), pid, reply, page))
         print(f"[comments] pid={pid} 延后重试，{exc}", flush=True)
-        return "defer" if exc.status in ("auth", "verification") else False
+        if exc.status == "auth":
+            raise
+        return False
 
     next_page = page + 1 if comments and page < last_page else 0
     with conn:
         for comment in comments:
-            db_insert_comment(conn, {**comment, "pid": pid})
+            save_comment(conn, {**comment, "pid": pid})
+        retry_at = int(time.time())
+        if not next_page:
+            stored = conn.execute("SELECT COUNT(*) FROM comments WHERE pid=?", (pid,)).fetchone()[0]
+            if stored < (total if total is not None else reply):
+                next_page = 1
+                retry_at += 3600
         conn.execute("""
-            UPDATE crawler_comment_sync SET next_page=?, retry_at=?
+            UPDATE crawler_comment_sync SET next_page=?, retry_at=?, last_synced_page=?
             WHERE pid=? AND expected_reply=? AND next_page=?
-        """, (next_page, int(time.time()), pid, reply, page))
+        """, (next_page, retry_at, max(1, min(page, last_page)), pid, reply, page))
     return True
 
 
@@ -390,26 +589,44 @@ def credentials(settings):
 def daily_refresh(conn):
     current = credentials(read_settings())
     deadline = time.monotonic() + DAILY_REFRESH_MAX_SEC
-    for page in range(1, (DAILY_REFRESH_TARGET + PAGE_SIZE - 1) // PAGE_SIZE + 1):
+    first = conn.execute("SELECT daily_page FROM crawler_refresh_progress WHERE id=1").fetchone()[0]
+    last = (DAILY_REFRESH_TARGET + PAGE_SIZE - 1) // PAGE_SIZE
+    for page in range(first, last + 1):
         health = read_health()
         if health.get("status") != "ok" or time.time() - health.get("heartbeat", 0) >= 600:
             print("[daily] 暂停回刷，等待主爬虫恢复", flush=True)
             return
-        if time.monotonic() >= deadline or not refresh_page(conn, current, page):
+        if time.monotonic() >= deadline:
+            return
+        has_posts = refresh_page(conn, current, page, background=True)
+        with conn:
+            conn.execute("UPDATE crawler_refresh_progress SET daily_page=? WHERE id=1",
+                         (page + 1 if has_posts and page < last else 1,))
+        if not has_posts:
             break
         time.sleep(3)
     print(f"[daily] 回刷结束，最后处理页 {page}", flush=True)
 
 
+def maintain(conn, current):
+    page, try_revisit = conn.execute("SELECT recent_page, try_revisit FROM crawler_refresh_progress WHERE id=1").fetchone()
+    if not (try_revisit and refresh_due_post(conn, current)):
+        has_posts = refresh_page(conn, current, page)
+        page = page + 1 if has_posts and page < REFRESH_PAGES else 2
+    with conn:
+        conn.execute("UPDATE crawler_refresh_progress SET recent_page=?, try_revisit=? WHERE id=1",
+                     (page, not try_revisit))
+    for slot in range(COMMENT_PAGES_PER_ROUND):
+        if not sync_comment_page(conn, current, prefer_followed=slot == 0):
+            break
+
+
 def main():
     health = {"pid": os.getpid(), "last_success": 0, "upstream_pid": None, "db_pid": None}
     failures = 0
-    refresh_page_number = 1
     conn = None
     last_credentials = None
     not_before = 0
-    comment_defers = 0        # 评论接口连续凭证拒绝的轮数
-    comment_quiet_until = 0.0  # 评论接口静默截止时刻（monotonic），静默期新帖发现照常
 
     def progress(status, detail, **updates):
         changed = (health.get("status"), health.get("detail")) != (status, detail)
@@ -453,43 +670,18 @@ def main():
             progress("database", type(exc).__name__)
         except CrawlError as exc:
             failures += 1
-            delay = CREDENTIAL_RETRY.get(
-                exc.status, max(exc.retry_after, min(900, 60 * 2 ** min(failures - 1, 4)))
-            )
+            delay = max(exc.retry_after, CREDENTIAL_RETRY.get(
+                exc.status, min(900, 60 * 2 ** min(failures - 1, 4))))
             progress(exc.status, str(exc))
         else:
             failures = 0
-            # 发现和提交新帖优先。每轮最多一页回刷、数页评论。
+            # 近期列表和历史热帖轮流使用同一个维护请求。
             try:
-                time.sleep(REFRESH_SLEEP)
-                has_posts = refresh_page(conn, current, refresh_page_number)
-                refresh_page_number = refresh_page_number % REFRESH_PAGES + 1 if has_posts else 1
-                for _ in range(COMMENT_PAGES_PER_ROUND):
-                    if time.monotonic() < comment_quiet_until:
-                        break  # 评论静默期：跳过评论请求，给上游风控窗口留恢复时间
-                    time.sleep(REFRESH_SLEEP)
-                    result = sync_comment_page(conn, current)
-                    if result is True:
-                        comment_defers = 0
-                        continue
-                    if result == "defer":
-                        # 评论接口被上游间歇拒绝（40001 风控窗口）：
-                        # 连续 3 轮失败则静默 15 分钟，避免对被拒窗口空耗请求。
-                        comment_defers += 1
-                        if comment_defers >= 3:
-                            comment_quiet_until = time.monotonic() + 900
-                            comment_defers = 0
-                            progress("comments_auth",
-                                     "评论接口被上游拒绝，静默等待（新帖同步不受影响）")
-                            print("[comments] 连续凭证拒绝，评论同步静默 15 分钟", flush=True)
-                    break
+                maintain(conn, current)
             except CrawlError as exc:
                 print(f"[maintenance] {exc.status}: {exc}", flush=True)
-                if exc.status == "rate_limited":
-                    delay = max(60, exc.retry_after)
-                    progress("rate_limited", str(exc))
-                elif exc.status in CREDENTIAL_RETRY:
-                    delay = CREDENTIAL_RETRY[exc.status]
+                if exc.status in CREDENTIAL_RETRY or exc.status == "rate_limited" or exc.retry_after:
+                    delay = max(ROUND_SLEEP, exc.retry_after, CREDENTIAL_RETRY.get(exc.status, 0))
                     progress(exc.status, str(exc))
             except sqlite3.Error as exc:
                 print(f"[maintenance] DB {type(exc).__name__}", flush=True)

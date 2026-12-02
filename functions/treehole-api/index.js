@@ -76,7 +76,8 @@ const IP_DAILY_REPORT_LIMIT = 30;
 const DAY_MS = 86_400_000;
 
 // Agent 接入（2026-11-28 起全开放：免 Token、免登录，走统一 IP 限流）
-const AGENT_LIST_LIMIT = 30;      // 列表接口单次最大返回数
+const AGENT_LIST_LIMIT = 100;
+const AGENT_DIGEST_LIMIT = 30;
 const AGENT_DIGEST_DEFAULT_DAYS = 3;  // digest 默认回看天数
 
 // 输入限制
@@ -1745,9 +1746,13 @@ function requireAuthOrGuest(req) {
 
 // ==================== Agent 数据查询（全开放：免 Token、免登录，按 IP 限流） ====================
 
+function agentText(value) {
+  return (value || "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+}
+
 /** 帖子列表字段精简（正文截断 140 字，省 Agent token） */
 function slimPost(p) {
-  const text = (p.text || "").replace(/[\x00-\x1f\x7f]/g, "").trim();
+  const text = agentText(p.text).replace(/\s+/g, " ").trim();
   return {
     pid: p.pid,
     timestamp: p.timestamp,
@@ -1757,59 +1762,69 @@ function slimPost(p) {
   };
 }
 
-/** Agent 查询函数：最新帖 */
-function agentLatest(limit) {
-  return queryAll(
-    "SELECT pid, text, timestamp, likenum, reply, type, COALESCE(category,'其他') as category FROM holes ORDER BY pid DESC LIMIT ?",
-    [limit]
-  ).map(slimPost);
+class AgentInputError extends Error {}
+
+function agentInt(value, name, minimum, fallback) {
+  if (value == null) return fallback;
+  const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  if (!Number.isSafeInteger(n) || n < minimum) throw new AgentInputError(`${name} 必须是 ≥ ${minimum} 的整数`);
+  return n;
 }
 
-/** Agent 查询函数：热帖 */
-function agentHot(days, limit) {
-  const since = Math.floor(Date.now() / 1000) - days * 86400;
-  return queryAll(
-    "SELECT pid, text, timestamp, likenum, reply, type FROM holes WHERE timestamp >= ? ORDER BY likenum DESC, pid DESC LIMIT ?",
-    [since, limit]
-  ).map(slimPost);
+async function agentList(kind, args) {
+  let keyword = args.keyword ?? "";
+  if (typeof keyword !== "string") throw new AgentInputError("keyword 必须是字符串");
+  keyword = keyword.trim();
+  if (keyword.includes("\0")) throw new AgentInputError("关键词含无效字符");
+  if (keyword.length > MAX_KEYWORD_LEN) throw new AgentInputError(`关键词最长 ${MAX_KEYWORD_LEN} 字`);
+  let pid = agentInt(args.pid, "pid", 1);
+  if (pid == null && /^#\d+$/.test(keyword)) {
+    pid = agentInt(keyword.slice(1), "pid", 1);
+    keyword = "";
+  }
+  const days = agentInt(args.days, "days", 0, kind === "hot" ? 7 : 0);
+  const since = days ? Math.max(0, Math.floor(Date.now() / 1000) - days * 86400) : null;
+  const minLike = agentInt(args.min_like, "min_like", 0, 0);
+  const fixedSort = { latest: "time", hot: "like" };
+  const sort = fixedSort[kind] ?? args.sort ?? "like";
+  if (sort !== "time" && sort !== "like") throw new AgentInputError("sort 可选 time 或 like");
+  const limit = Math.min(agentInt(args.limit, "limit", 1, 15), AGENT_LIST_LIMIT);
+  const page = agentInt(args.page, "page", 1, 1);
+  const offset = (page - 1) * limit;
+  if (!Number.isSafeInteger(offset)) throw new AgentInputError("页码超出范围");
+  const result = await runSearch(DB_PATH, {
+    keyword, pid, since, minLike, sort, limit, page, agentView: true, countOnly: kind === "count",
+  });
+  if (kind === "count") return result;
+  const hasMore = offset + result.posts.length < result.total;
+  return { ...result, posts: result.posts.map(slimPost), has_more: hasMore, next_page: hasMore ? page + 1 : null };
 }
 
-/** Agent 查询函数：搜索 */
-function agentSearch(keyword, limit) {
-  const like = `%${keyword}%`;
-  return queryAll(
-    "SELECT pid, text, timestamp, likenum, reply, type FROM holes WHERE text LIKE ? ORDER BY likenum DESC, pid DESC LIMIT ?",
-    [like, limit]
-  ).map(slimPost);
-}
-
-/** Agent 查询函数：帖子详情（含评论全文） */
-function agentPost(pid) {
-  const post = queryOne(
-    "SELECT pid, text, type, timestamp, reply, likenum, tag FROM holes WHERE pid = ?",
-    [pid]
-  );
-  if (!post) return null;
-  const comments = queryAll(
-    "SELECT cid, text, timestamp, name, comment_id, quote FROM comments WHERE pid = ? ORDER BY cid ASC",
-    [pid]
-  ).map((c) => ({
-    cid: c.cid,
-    timestamp: c.timestamp,
-    name: c.name,
-    text: (c.text || "").replace(/[\x00-\x1f\x7f]/g, ""),
-    quote: c.quote || null,
-  }));
-  return {
-    post: {
-      pid: post.pid,
-      timestamp: post.timestamp,
-      text: (post.text || "").replace(/[\x00-\x1f\x7f]/g, ""),
-      likenum: post.likenum,
-      reply: post.reply,
-    },
-    comments,
-  };
+/** 省略评论分页参数时兼容原有的完整详情。 */
+function agentPost(pid, args) {
+  if (pid == null) throw new AgentInputError("请提供洞号 pid");
+  const paged = args.comment_page != null || args.comment_limit != null;
+  const page = agentInt(args.comment_page, "comment_page", 1, 1);
+  const limit = Math.min(agentInt(args.comment_limit, "comment_limit", 1, AGENT_LIST_LIMIT), AGENT_LIST_LIMIT);
+  const offset = (page - 1) * limit;
+  if (!Number.isSafeInteger(offset)) throw new AgentInputError("评论页码超出范围");
+  return db.transaction(() => {
+    const row = queryOne("SELECT * FROM holes WHERE pid=?", [pid]);
+    if (!row) return null;
+    const post = { pid, text: agentText(row.text), timestamp: row.timestamp, reply: row.reply,
+      likenum: row.likenum, updated_at: row.updated_at ?? row.crawled_at ?? null };
+    const sql = "SELECT cid, timestamp, name, text, quote FROM comments WHERE pid=? ORDER BY cid";
+    const rows = paged ? queryAll(sql + " LIMIT ? OFFSET ?", [pid, limit, offset]) : queryAll(sql, [pid]);
+    const comments = rows.map((c) => ({ ...c, text: agentText(c.text), quote: c.quote || null }));
+    const result = { post, comments, stored_comments: comments.length };
+    if (paged) {
+      result.stored_comments = queryOne("SELECT COUNT(*) AS n FROM comments WHERE pid=?", [pid]).n;
+      result.comment_page = page;
+      result.comment_page_size = limit;
+      result.next_comment_page = offset + comments.length < result.stored_comments ? page + 1 : null;
+    }
+    return result;
+  })();
 }
 
 /** Agent 查询函数：周报列表 */
@@ -1846,11 +1861,11 @@ function agentDigest(sinceTs) {
   const since = sinceTs || (Math.floor(Date.now() / 1000) - AGENT_DIGEST_DEFAULT_DAYS * 86400);
   const newPosts = queryAll(
     "SELECT pid, text, timestamp, likenum, reply, type FROM holes WHERE timestamp >= ? ORDER BY pid DESC LIMIT ?",
-    [since, AGENT_LIST_LIMIT]
+    [since, AGENT_DIGEST_LIMIT]
   ).map(slimPost);
   const hotPosts = queryAll(
     "SELECT pid, text, timestamp, likenum, reply, type FROM holes WHERE timestamp >= ? ORDER BY likenum DESC, pid DESC LIMIT ?",
-    [since, AGENT_LIST_LIMIT]
+    [since, AGENT_DIGEST_LIMIT]
   ).map(slimPost);
   const weekly = queryAll(
     "SELECT week_start, week_end, created_at FROM weekly_reports WHERE created_at >= ? ORDER BY week_start DESC",
@@ -1885,47 +1900,60 @@ function agentError(res, status, error, message) {
 
 // ==================== MCP 端点（/mcp，全开放免鉴权，Streamable HTTP） ====================
 // 工具定义与 REST /api/agent/* 数据同源，复用上方 agent* 查询函数。
+const agentFilters = {
+  keyword: { type: "string", maxLength: MAX_KEYWORD_LEN, description: "正文包含的字面关键词。单独传 #洞号 可精确定位帖子" },
+  pid: { type: "integer", minimum: 1, description: "精确匹配洞号，可与其他条件组合" },
+  days: { type: "integer", minimum: 0, description: "最近多少天发布，0 表示全部历史" },
+  min_like: { type: "integer", minimum: 0, description: "最少收藏数" },
+};
+const agentPaging = {
+  page: { type: "integer", minimum: 1, default: 1, description: "从 1 开始，后续页见 next_page" },
+  limit: { type: "integer", minimum: 1, maximum: AGENT_LIST_LIMIT, default: 15, description: "每页帖子数" },
+};
 const MCP_TOOLS = [
   {
     name: "get_latest_posts",
-    description: "获取北大树洞最新发布的帖子列表。",
+    description: "按发布时间从新到旧列出本地已收录的帖子，返回匹配总数和下一页。",
     inputSchema: {
       type: "object",
-      properties: {
-        limit: { type: "integer", minimum: 1, maximum: 30, default: 15, description: "返回数量（1-30，默认15）" },
-      },
+      properties: { ...agentFilters, ...agentPaging },
     },
   },
   {
     name: "get_hot_posts",
-    description: "获取近期热帖（按收藏数降序排列）。",
+    description: "按收藏数从高到低列出帖子，默认最近 7 天。返回匹配总数和下一页。",
     inputSchema: {
       type: "object",
       properties: {
-        days: { type: "integer", minimum: 1, maximum: 14, default: 7, description: "回看天数（1-14，默认7）" },
-        limit: { type: "integer", minimum: 1, maximum: 30, default: 15, description: "返回数量（1-30，默认15）" },
+        ...agentFilters, ...agentPaging, days: { ...agentFilters.days, default: 7 },
       },
     },
   },
   {
     name: "search_posts",
-    description: "按关键词搜索树洞帖子。",
+    description: "按洞号、正文关键词、时间范围、最低收藏数筛选。返回匹配总数和下一页。省略筛选条件即查询全库。",
     inputSchema: {
       type: "object",
       properties: {
-        keyword: { type: "string", description: "搜索关键词（必填，最长80字）" },
-        limit: { type: "integer", minimum: 1, maximum: 30, default: 15, description: "返回数量（1-30，默认15）" },
+        ...agentFilters, ...agentPaging,
+        sort: { type: "string", enum: ["like", "time"], default: "like", description: "like 按收藏数，time 按发布时间，均为降序" },
       },
-      required: ["keyword"],
     },
   },
   {
+    name: "count_posts",
+    description: "按搜索条件统计本地收录的帖子数，只返回 total。省略条件可查全库总数。",
+    inputSchema: { type: "object", properties: agentFilters },
+  },
+  {
     name: "get_post",
-    description: "查看指定帖子的全文与评论。",
+    description: "按洞号获取帖子全文、上游回复数、本地已收录的评论及最近采集时间。",
     inputSchema: {
       type: "object",
       properties: {
-        pid: { type: "integer", description: "帖子 ID（纯数字）" },
+        pid: agentFilters.pid,
+        comment_page: { type: "integer", minimum: 1, description: "可选。分页读取长讨论时从第 1 页开始" },
+        comment_limit: { type: "integer", minimum: 1, maximum: AGENT_LIST_LIMIT, description: "每页评论数。省略两个分页参数时返回全部已收录评论" },
       },
       required: ["pid"],
     },
@@ -1958,27 +1986,19 @@ const MCP_TOOLS = [
   },
 ];
 
-/** MCP 工具参数取值：默认值 + 区间收敛 */
-function mcpClampInt(value, min, max, fallback) {
-  const n = parseInt(value, 10);
-  return Math.min(Math.max(Number.isFinite(n) ? n : fallback, min), max);
-}
-
 /** MCP 工具调度：复用 agent* 查询函数（与 REST /api/agent/* 完全同源） */
 function mcpCallTool(name, args) {
   switch (name) {
     case "get_latest_posts":
-      return { posts: agentLatest(mcpClampInt(args.limit, 1, AGENT_LIST_LIMIT, 15)) };
+      return agentList("latest", args);
     case "get_hot_posts":
-      return { posts: agentHot(mcpClampInt(args.days, 1, 14, 7), mcpClampInt(args.limit, 1, AGENT_LIST_LIMIT, 15)) };
-    case "search_posts": {
-      const keyword = (args.keyword || "").toString().replace(/[\x00-\x1f\x7f]/g, "").trim();
-      if (!keyword) throw new Error("keyword 不能为空");
-      if (keyword.length > MAX_KEYWORD_LEN) throw new Error(`关键词最长 ${MAX_KEYWORD_LEN} 字`);
-      return { posts: agentSearch(keyword, mcpClampInt(args.limit, 1, AGENT_LIST_LIMIT, 15)) };
-    }
+      return agentList("hot", args);
+    case "search_posts":
+      return agentList("search", args);
+    case "count_posts":
+      return agentList("count", args);
     case "get_post": {
-      const result = agentPost(parseInt(args.pid, 10));
+      const result = agentPost(agentInt(args.pid, "pid", 1, null), args);
       if (!result) throw new Error("帖子不存在");
       return result;
     }
@@ -2014,12 +2034,12 @@ async function handleMcpRequest(req, res, ip) {
   if (!rateLimit(ip, false)) { sendError(res, 429, "请求过于频繁，每 IP 每分钟限 30 次"); return; }
   const body = JSON.parse((await readBody(req)) || "null");
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  const server = new McpServer({ name: "autothole", version: "1.0.0" }, { capabilities: { tools: {} } });
+  const server = new McpServer({ name: "autothole", version: "1.1.0" }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: MCP_TOOLS }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: toolArgs } = request.params;
     try {
-      const data = mcpCallTool(name, toolArgs || {});
+      const data = await mcpCallTool(name, toolArgs || {});
       return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
     } catch (e) {
       return { isError: true, content: [{ type: "text", text: `工具调用失败: ${e.message}` }] };
@@ -3760,29 +3780,14 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         const server_time = Math.floor(Date.now() / 1000);
-        if (route === "agent/latest") {
-          const limit = Math.min(Math.max(parseInt(query.limit, 10) || 15, 1), AGENT_LIST_LIMIT);
-          agentJson(res, 200, { ok: true, server_time, data: { posts: agentLatest(limit) } });
-          return;
-        }
-        if (route === "agent/hot") {
-          const days = Math.min(Math.max(parseInt(query.days, 10) || 7, 1), 14);
-          const limit = Math.min(Math.max(parseInt(query.limit, 10) || 15, 1), AGENT_LIST_LIMIT);
-          agentJson(res, 200, { ok: true, server_time, data: { posts: agentHot(days, limit) } });
-          return;
-        }
-        if (route === "agent/search") {
-          const keyword = (query.keyword || "").toString().replace(/[\x00-\x1f\x7f]/g, "").trim();
-          if (!keyword) { agentError(res, 400, "bad_request", "keyword 不能为空"); return; }
-          if (keyword.length > MAX_KEYWORD_LEN) { agentError(res, 400, "bad_request", `关键词最长 ${MAX_KEYWORD_LEN} 字`); return; }
-          const limit = Math.min(Math.max(parseInt(query.limit, 10) || 15, 1), AGENT_LIST_LIMIT);
-          agentJson(res, 200, { ok: true, server_time, data: { posts: agentSearch(keyword, limit) } });
+        if (["agent/latest", "agent/hot", "agent/search", "agent/count"].includes(route)) {
+          const data = await agentList(route.slice("agent/".length), query);
+          agentJson(res, 200, { ok: true, server_time, data });
           return;
         }
         if (route.startsWith("agent/post/")) {
-          const pid = parseInt(route.split("/")[2], 10);
-          if (!pid) { agentError(res, 400, "bad_request", "pid 无效"); return; }
-          const result = agentPost(pid);
+          const pid = agentInt(route.slice("agent/post/".length), "pid", 1);
+          const result = agentPost(pid, query);
           if (!result) { agentError(res, 404, "not_found", "帖子不存在"); return; }
           agentJson(res, 200, { ok: true, server_time, data: result });
           return;
@@ -3812,6 +3817,10 @@ const server = http.createServer(async (req, res) => {
         agentError(res, 404, "not_found", `未知 Agent 路由: /api/${route}`);
         return;
       } catch (e) {
+        if (e instanceof AgentInputError) {
+          agentError(res, 400, "bad_request", e.message);
+          return;
+        }
         alertAdmin("error", "server_error", `Agent 接口错误: ${e.message.slice(0, 80)}`, `路由: /api/${route}\n堆栈: ${e.stack || e.message}`, ip);
         agentError(res, 500, "server_error", e.message);
         return;

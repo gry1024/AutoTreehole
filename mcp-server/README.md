@@ -1,65 +1,50 @@
-# autothole-mcp
+# AutoTreehole MCP
 
-> AutoTreehole MCP Server — 让 Claude Code / Cursor / Codex 等 AI 助手直接查询北大树洞
+从树洞存档获取帖子、评论和周报。支持 Streamable HTTP 和 stdio。查询只读取站点数据库。
 
-把北大树洞的数据接入你的 AI 编程助手。配置完成后，直接用自然语言提问即可，AI 会自动调用工具查询最新树洞、搜索关键词、阅读周报——你的智能体从此拥有对树洞的全局记忆。
+## 配置
 
-## 快速开始
-
-### 1. 获取 Token
-
-前往 AutoTreehole 网站的 **MCP** 页面，用北大校园邮箱账号登录后生成一个 Token（`ath_` 开头）。
-
-### 2. 配置 AI 客户端
-
-将下方配置粘贴到你的 AI 客户端的 MCP 设置中（以 Claude Code 为例，配置文件通常在 `~/.claude/claude_desktop_config.json`）：
+支持 Streamable HTTP 的客户端可直接连接站点 MCP 页面提供的 `/mcp` 地址。使用本地 stdio 包时，将 `AUTOTREEHOLE_URL` 设置为站点根地址。服务开放只读查询，旧配置中的 `AUTOTREEHOLE_TOKEN` 可省略。
 
 ```json
 {
   "mcpServers": {
     "autothole": {
-      "command": "npx",
-      "args": ["-y", "autothole-mcp"],
-      "env": {
-        "AUTOTREEHOLE_URL": "<站点地址>",
-        "AUTOTREEHOLE_TOKEN": "<你的 Token>"
-      }
+      "command": "node",
+      "args": ["<本地 mcp-server/index.js 的绝对路径>"],
+      "env": { "AUTOTREEHOLE_URL": "<站点根地址>" }
     }
   }
 }
 ```
 
-### 3. 开始对话
-
-```
-你：最近有什么新鲜的树洞？
-AI：（自动调用 get_latest_posts，返回最新帖子）
-```
+首次从源码运行时，在 `mcp-server` 目录执行 `npm install`。本地包从站点读取工具目录。站点按 IP 对只读接口统一限流，每分钟 30 次。
 
 ## 可用工具
 
-| 工具 | 作用 | 参数 |
-|------|------|------|
-| `get_latest_posts` | 获取最新发布的树洞 | `limit`（1-30） |
-| `get_hot_posts` | 获取近期热帖（按收藏排序） | `days`（1-14）、`limit` |
-| `search_posts` | 按关键词搜索 | `keyword`（必填）、`limit` |
-| `get_post` | 查看帖子全文与评论 | `pid` |
-| `get_weekly_reports` | 列出所有树洞周报 | — |
-| `get_weekly_report` | 查看指定一期周报全文 | `week_start` |
-| `get_digest` | 获取自某时间点以来的动态摘要（全局记忆） | `since`（天数或时间戳） |
+| 工具 | 用途 |
+|---|---|
+| `search_posts` | 按洞号、正文关键词、时间范围、最低收藏数筛选。用 `sort=time` 按最新发布排序，或用默认的 `sort=like` 按收藏排序 |
+| `count_posts` | 用相同条件统计帖子数。省略条件时返回全库存档数 |
+| `get_latest_posts` | 按发布时间降序列帖，支持筛选和分页 |
+| `get_hot_posts` | 按收藏数降序列帖。默认最近 7 天，`days=0` 查询全部历史 |
+| `get_post` | 按 `pid` 取全文和评论。`post.reply` 为上游回复数，`stored_comments` 为本地已收录评论数，`post.updated_at` 为最近一次观察的 Unix 秒数 |
+| `get_weekly_reports` | 列出各期周报 |
+| `get_weekly_report` | 按 `week_start` 时间戳取一期周报 |
+| `get_digest` | 取新帖、热帖和周报摘要。`since` 可传天数（最多 365）或 Unix 秒数 |
 
-## 环境变量
+列表和计数都可组合使用 `keyword`、`pid`、`min_like` 和 `days`。关键词匹配正文中的字面子串，单独传 `"#12345"` 可精确定位洞号。三个列表工具每页默认 15 条，最多 100 条。返回的 `total` 是所有匹配帖子数，`next_page` 是下一页页码，取值为 `null` 时已翻完。
 
-| 变量 | 说明 |
-|------|------|
-| `AUTOTREEHOLE_URL` | AutoTreehole 站点地址（如 `https://autotreehole.cn`） |
-| `AUTOTREEHOLE_TOKEN` | 你的个人 API Token（`ath_` 开头） |
+### 调用示例
 
-## 限制
+| 要查什么 | 工具和参数 |
+|---|---|
+| 考试相关帖子中，最近发布的第 2 页 | `search_posts({"keyword":"考试","sort":"time","page":2,"limit":100})` |
+| 全部历史中收藏最多的 50 个帖子 | `get_hot_posts({"days":0,"limit":50})` |
+| 最近 30 天提到选课且至少有 20 个收藏的帖子数 | `count_posts({"keyword":"选课","days":30,"min_like":20})` |
+| 指定洞号的正文和前 50 条评论 | `get_post({"pid":12345,"comment_page":1,"comment_limit":50})` |
 
-- 仅限北大校园邮箱认证用户使用（邀请码用户不可用）
-- 每 Token 每分钟 20 次、每天 500 次请求
-- 所有接口均为只读
+`get_post` 默认返回全部已收录评论。传入任一评论分页参数时，每页最多 100 条，按 `next_comment_page` 继续。
 
 ## 许可证
 

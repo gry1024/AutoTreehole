@@ -60,41 +60,21 @@
 
 两者从 `.env` 读取。令牌临近过期时，API 的 `/api/status` 会返回剩余天数，前端据此给出视觉提示。
 
-### 数据采集策略
+### 数据采集与恢复
 
-爬虫采用三层采集策略，兼顾实时性与数据完整性：
+- 主爬虫从首页翻到已收录的洞号，一次事务提交新帖和已见帖子的最新内容。翻页中断保留原水位。
+- 每轮有一次帖子维护请求。近期列表与到期的历史帖子交替使用这个名额。按洞号回访验证返回的 PID，保存正文、收藏数、回复数和观察时间。已有历史库在首次启动时自动建立回访队列。
+- 下表为定向回访的目标间隔。近期列表已经更新过的帖子从本次观察时间重新计时。积压时先处理到期最久的帖子，同时到期的按收藏数排序。
 
-#### 1. 增量发现（`discover_new`）
+| 上游收藏数 | 发布未满 7 天 | 发布满 7 天 |
+|---|---|---|
+| 0–19 | 随列表更新 | 随列表更新 |
+| 20–49 | 24 小时 | 7 天 |
+| 至少 50 | 6 小时 | 3 天 |
 
-- 以数据库 `MAX(pid)` 为高水位线
-- 每轮请求最新一页（25 条），筛选 `pid > 水位` 的新帖
-- 新帖按 pid 升序逐条入库，每条休眠 5 秒（速率控制）
-- 无新帖时休眠 60 秒后重试
-- 单轮最多翻 20 页（500 条），防止突发更新失控
-
-#### 2. 浅度回刷（`refresh_recent_posts`）
-
-- 每 5 轮触发一次
-- 翻 10 页（~250 条），更新已入库帖子的收藏量 / 评论数
-- 评论数增长的帖子自动补抓新评论
-- 翻页间隔 3 秒
-
-#### 3. 每日全量回刷（`daily_refresh`）
-
-- 每天凌晨 3:00 触发
-- 翻 200 页（~5000 条），更新元数据 + 补抓新评论
-- 同时扫描最近 7 天帖子是否被平台删除（`scan_deleted_posts`）
-- 翻页间隔 3 秒
-
-### 速率控制参数
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `SLEEP_PER_ITEM` | 5 秒 | 每条新帖入库后休眠 |
-| `COMMENT_SLEEP` | 2 秒 | 评论分页请求间隔 |
-| `ROUND_SLEEP` | 60 秒 | 无新帖时休眠 |
-| `REFRESH_SLEEP` | 3 秒 | 回刷翻页间隔 |
-| `ACTIVE_HOURS` | (0, 24) | 允许爬取时段 |
+- 每轮最多同步 3 页评论，其中一页优先处理跟进中的热帖。回复增长时保留正在读取的页码。已经读完的长帖从上次末页继续，定向回访也会复核该页。返回的评论数有缺口时保留补采任务。
+- 每日凌晨 3 点的任务回刷最近 200 页，每页 25 帖。它与主爬虫共用 SQLite 中的请求窗口，任意 60 秒合计最多 5 次，每日任务最多占 3 次。请求串行执行，两次之间至少间隔 2.5 秒。每日任务暂停时保留下次页码。
+- HTTP 429、服务端指定的 `Retry-After`、账号认证拒绝或验证要求会暂停两个任务，重启后继续遵守冷却。单独收到评论接口的业务码 40001 时，评论同步暂停 15 分钟。JWT 到期后等待更新凭证。
 
 ### LLM 自动分类
 
@@ -462,41 +442,28 @@ AutoTreehole 提供 Agent 接入能力，让 Claude Code / Cursor / Codex 等 AI
 ### 架构
 
 ```
-AI 客户端（本地）  ──MCP(stdio)──▶  autothole-mcp（本地 Node 进程）
-                                          │  HTTPS REST + Bearer Token
-                                          ▼
-                              Nginx:80 ──▶ Node API /api/agent/*
+AI 客户端 ── Streamable HTTP ───────────────────▶ /mcp
+AI 客户端 ── stdio ──▶ autothole-mcp ── HTTP ───▶ /mcp
+应用程序 ── GET ───────────────────────────────▶ /api/agent/*
 ```
 
-- 后端新增 `/api/agent/*` 只读 REST 接口，复用现有查询函数
-- `mcp-server/` 目录提供本地 MCP Server 包（`npx autothole-mcp` 运行）
-- 前端导航栏"MCP"页提供完整配置指南与 Token 管理
-
-### Token 机制
-
-- 格式 `ath_<22位随机>`，仅 PKU 校园邮箱用户可用（邀请码用户不开放）
-- 只存 SHA-256 hash，明文仅创建时一次性展示，遗失只能撤销重建
-- 每账号最多 3 个 Token，支持标签、调用统计、撤销
+两个 MCP 入口使用站点返回的同一份工具目录。REST 和 MCP 从同一个 SQLite 存档查询。分页列表和精确计数在只读工作线程运行，工具调用不会触发上游采集。站点的 MCP 页提供连接地址。
 
 ### 接口列表（全部只读）
 
 | 路径 | 说明 |
 |------|------|
-| `GET /api/agent/latest` | 最新帖（limit 1-30） |
-| `GET /api/agent/hot` | 热帖（days 1-14、limit 1-30） |
-| `GET /api/agent/search` | 关键词搜索（keyword 必填） |
-| `GET /api/agent/post/:pid` | 帖子全文与评论 |
+| `GET /api/agent/latest` | 按发布时间降序 |
+| `GET /api/agent/hot` | 按收藏数降序，默认最近 7 天，`days=0` 查全部历史 |
+| `GET /api/agent/search` | 组合筛选，可用 `sort=time` 或 `sort=like` |
+| `GET /api/agent/count` | 返回相同筛选条件的匹配总数 `total` |
+| `GET /api/agent/post/:pid` | 帖子全文、最后观察时间与已收录评论，可用 `comment_page` 和 `comment_limit` 分页 |
 | `GET /api/agent/weekly` | 周报列表 |
 | `GET /api/agent/weekly/:week_start` | 单期周报全文 |
 | `GET /api/agent/digest` | 增量摘要（since 天数或时间戳，模拟全局记忆） |
-| `GET /api/agent/token/list\|create\|revoke` | Token 管理（Cookie 鉴权） |
 
-### 限流（独立桶，按 token）
-
-- 每 token 每分钟 20 次、每天 500 次
-- 全局每分钟 60 次（保护服务器）
-- 超限返回 429 并触发 `alertAdmin` 告警
+列表和计数均支持 `keyword`、`pid`、`days`、`min_like`。三个列表接口的 `page` 从 1 起，`limit` 默认 15、每页最多 100。每页返回 `total`、`has_more` 和 `next_page`。同分帖子按洞号降序排列。接口按 IP 限流，每分钟 30 次。
 
 ### MCP 工具
 
-MCP Server 暴露 7 个工具：`get_latest_posts` / `get_hot_posts` / `search_posts` / `get_post` / `get_weekly_reports` / `get_weekly_report` / `get_digest`，每个工具的 inputSchema 用 JSON Schema 声明参数，AI 据此自动决定调用时机。
+工具参数和调用示例见 [MCP 查询说明](mcp-server/README.md#可用工具)。
