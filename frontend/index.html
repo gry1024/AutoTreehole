@@ -5064,14 +5064,17 @@ async function followDetailComments(pid, request, data, area){
   }
   const isCurrent = () => request === detailRequest && area.closest('#panel-detail.active');
   for(let i=0; i<10; i++){
-    await new Promise(resolve => setTimeout(resolve, 30000));
+    const afterCooldown = (data.comment_sync?.retry_at || 0) * 1000 - Date.now() + 1000;
+    await new Promise(resolve => setTimeout(resolve, Math.max(30000, Math.min(afterCooldown, 3600000))));
     if(!isCurrent()) return;
     if(document.hidden) continue;
     try{
       const fresh = await api(`/show?pid=${pid}`, {}, {retries:0});
       if(!isCurrent() || !fresh.post) return;
       if(fresh.comments.length !== data.comments.length || fresh.post.reply !== data.post.reply ||
-         fresh.comment_sync?.status !== data.comment_sync?.status){
+         fresh.comment_sync?.status !== data.comment_sync?.status ||
+         fresh.comment_sync?.retry_at !== data.comment_sync?.retry_at ||
+         fresh.comment_sync?.wait_reason !== data.comment_sync?.wait_reason){
         area.querySelector('.comments-head .count').textContent = detailCommentCount(fresh);
         area.querySelector('.detail-reply-count').textContent = fmtNum(fresh.post.reply);
         area.querySelector('.comment-list').innerHTML = detailCommentsHTML(fresh);
@@ -5131,7 +5134,10 @@ function detailCommentsHTML(data){
   let notice = '';
   if(comments.length < data.post.reply){
     const sync = data.comment_sync;
-    if(sync?.status === 'pending') notice = '评论正在排队补采。';
+    if(sync?.status === 'pending' && sync.retry_at){
+      const reason = sync.wait_reason === 'access' ? '树洞评论读取受限，补采已暂停。' : '评论已排队补采。';
+      notice = `${reason}最早重试时间为 ${fmtTime(sync.retry_at)}。`;
+    }else if(sync?.status === 'pending') notice = '评论正在排队补采。';
     else if(sync?.status === 'limited') notice = `上次同步时，树洞评论接口返回了 ${sync.visible_total} 条可读取的评论。`;
     else notice = '本站尚未收录全部评论。';
   }else if(!comments.length){

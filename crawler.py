@@ -334,6 +334,16 @@ def db_connect() -> sqlite3.Connection:
             ON CONFLICT(pid) DO UPDATE SET expected_reply=excluded.expected_reply, next_page=1,
                 last_synced_page=0, retry_at=MAX(crawler_comment_sync.retry_at,excluded.retry_at)
         """, (int(time.time()),))
+    if "last_error" not in sync_columns:
+        conn.execute("ALTER TABLE crawler_comment_sync ADD COLUMN last_error TEXT")
+        confirmed = conn.execute("""
+            SELECT s.pid,h.reply,s.visible_total,s.retry_at
+            FROM crawler_comment_sync s JOIN holes h ON h.pid=s.pid
+            WHERE s.next_page=0 AND s.expected_reply=h.reply AND s.visible_total>h.reply
+              AND (SELECT COUNT(*) FROM comments c WHERE c.pid=s.pid)>=s.visible_total
+        """).fetchall()
+        for pid, previous, total, checked_at in confirmed:
+            raise_confirmed_reply(conn, pid, previous, total, checked_at)
     conn.commit()
     return conn
 
@@ -341,6 +351,17 @@ def db_connect() -> sqlite3.Connection:
 def db_max_pid(conn: sqlite3.Connection) -> int:
     row = conn.execute("SELECT MAX(pid) FROM holes").fetchone()
     return row[0] or 0
+
+
+def raise_confirmed_reply(conn, pid, previous, total, checked_at):
+    # 评论端返回的完整集合可能比此前读到的列表计数更新。
+    changed = conn.execute("""
+        UPDATE holes SET reply=?,updated_at=? WHERE pid=? AND reply=?
+          AND COALESCE(updated_at,crawled_at,0)<=?
+    """, (total, checked_at, pid, previous, checked_at))
+    if changed.rowcount:
+        conn.execute("UPDATE crawler_comment_sync SET expected_reply=? WHERE pid=? AND expected_reply=?",
+                     (total, pid, previous))
 
 
 def save_comment(conn, c):
@@ -593,9 +614,10 @@ def sync_comment_page(conn, credentials, *, prefer_followed=False, prefer_reques
             raise
         with conn:
             conn.execute("""
-                UPDATE crawler_comment_sync SET retry_at=?
+                UPDATE crawler_comment_sync SET retry_at=?, last_error=?
                 WHERE pid=? AND expected_reply=? AND next_page=?
-            """, (int(time.time()) + (3600 if exc.status in ("auth", "comments_auth") else 900), pid, reply, page))
+            """, (int(time.time()) + (3600 if exc.status in ("auth", "comments_auth") else 900),
+                  exc.status, pid, reply, page))
         print(f"[comments] pid={pid} 延后重试，{exc}", flush=True)
         if exc.status == "auth":
             raise
@@ -613,12 +635,14 @@ def sync_comment_page(conn, credentials, *, prefer_followed=False, prefer_reques
                 retry_at += 3600
             elif stored < reply:
                 retry_at += DAY
-        conn.execute("""
-            UPDATE crawler_comment_sync SET next_page=?, retry_at=?, last_synced_page=?, visible_total=?,
+        checkpoint = conn.execute("""
+            UPDATE crawler_comment_sync SET next_page=?, retry_at=?, last_synced_page=?, visible_total=?, last_error=NULL,
                 requested_at=CASE WHEN ?=0 THEN 0 WHEN requested_at>0 THEN ? ELSE 0 END
             WHERE pid=? AND expected_reply=? AND next_page=?
         """, (next_page, retry_at, max(1, min(page, last_page)), total,
               next_page, int(time.time()), pid, reply, page))
+        if checkpoint.rowcount and not next_page and total is not None and total > reply:
+            raise_confirmed_reply(conn, pid, reply, total, retry_at)
     return True
 
 

@@ -816,9 +816,17 @@ function commentCoverage(post, stored) {
   if (post.deleted || !db.pragma("table_info(crawler_comment_sync)").some(c => c.name === "requested_at")) {
     return { status: "untracked" };
   }
-  const job = queryOne("SELECT next_page, retry_at, visible_total FROM crawler_comment_sync WHERE pid=?", [post.pid]);
+  const job = queryOne("SELECT * FROM crawler_comment_sync WHERE pid=?", [post.pid]);
   if (!job) return { status: "untracked" };
-  if (job.next_page > 0) return { status: "pending" };
+  if (job.next_page > 0) {
+    const now = Date.now() / 1000;
+    const gate = queryOne("SELECT paused_until,comment_resume,reason FROM crawler_request_gate WHERE id=1");
+    const retryAt = Math.ceil(Math.max(job.retry_at, gate?.paused_until || 0, gate?.comment_resume || 0));
+    if (retryAt <= now) return { status: "pending" };
+    const access = job.last_error === "comments_auth" || job.last_error === "auth" ||
+      gate?.comment_resume > now || (gate?.paused_until > now && ["auth","expired","verification"].includes(gate.reason));
+    return { status: "pending", retry_at: retryAt, wait_reason: access ? "access" : "retry" };
+  }
   if (job.visible_total != null && stored >= job.visible_total) {
     return { status: "limited", visible_total: job.visible_total, retry_at: job.retry_at };
   }

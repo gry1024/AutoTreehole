@@ -163,6 +163,8 @@ test("the website prioritizes incomplete threads once and preserves source coold
       ALTER TABLE holes ADD COLUMN deleted INTEGER DEFAULT 0;
       CREATE TABLE crawler_comment_sync(pid INTEGER PRIMARY KEY, expected_reply INTEGER, next_page INTEGER,
         retry_at INTEGER, requested_at INTEGER DEFAULT 0, visible_total INTEGER);
+      CREATE TABLE crawler_request_gate(id INTEGER PRIMARY KEY,paused_until REAL,comment_resume REAL,reason TEXT);
+      INSERT INTO crawler_request_gate VALUES(1,0,0,'');
       UPDATE holes SET reply=3 WHERE pid=2;
       INSERT INTO crawler_comment_sync VALUES(2,3,1,0,0,NULL),(500,3,2,0,0,NULL);
     `);
@@ -183,6 +185,8 @@ test("the website prioritizes incomplete threads once and preserves source coold
     archive.prepare("UPDATE crawler_comment_sync SET requested_at=?, retry_at=? WHERE pid=500").run(now - 60, now + 900);
     await hint(500);
     assert.deepEqual(job(500), { next_page: 2, retry_at: now + 900, requested_at: now - 60 });
+    archive.prepare("UPDATE crawler_request_gate SET comment_resume=? WHERE id=1").run(now + 1200);
+    assert.deepEqual((await show(500)).comment_sync, { status: "pending", retry_at: now + 1200, wait_reason: "access" });
     archive.prepare("UPDATE crawler_comment_sync SET next_page=0, requested_at=0, visible_total=0, retry_at=? WHERE pid=2").run(now + 3600);
     assert.deepEqual((await show(2)).comment_sync, { status: "limited", visible_total: 0, retry_at: now + 3600 });
     assert.equal((await (await hint(2)).json()).status, "limited");

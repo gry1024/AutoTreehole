@@ -198,6 +198,20 @@ class CrawlerTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT pid FROM comments ORDER BY pid").fetchall(), [(1,), (2,)])
         self.assertEqual(crawler.db_max_pid(self.db), 2)
 
+    def test_fully_received_newer_comment_count_updates_the_post_and_checkpoint(self):
+        with self.db:
+            crawler.sync_post(self.db, post(7, reply=1))
+        self.patch(crawler, "_do_request", Mock(return_value={
+            "data": [comment(n, 7) for n in (1, 2, 3)], "last_page": 1, "total": 3}))
+        crawler.sync_comment_page(self.db, self.auth)
+        self.assertEqual(self.db.execute("SELECT reply FROM holes WHERE pid=7").fetchone(), (3,))
+        self.assertEqual(self.db.execute("SELECT expected_reply,next_page FROM crawler_comment_sync WHERE pid=7")
+                         .fetchone(), (3, 0))
+        with self.db:
+            crawler.sync_post(self.db, post(7, reply=2), observed_at=self.now + 5)
+        crawler.sync_comment_page(self.db, self.auth)
+        self.assertEqual(self.db.execute("SELECT reply FROM holes WHERE pid=7").fetchone(), (2,))
+
     def test_growing_thread_resumes_and_only_rereads_tail_after_completion(self):
         with self.db:
             crawler.sync_post(self.db, post(7, 50, 149))
