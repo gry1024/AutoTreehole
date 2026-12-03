@@ -311,7 +311,8 @@ def db_connect() -> sqlite3.Connection:
         INSERT OR IGNORE INTO crawler_refresh_progress(id) VALUES (1);
     """)
     conn.execute("BEGIN IMMEDIATE")
-    if "last_synced_page" not in {row[1] for row in conn.execute("PRAGMA table_info(crawler_comment_sync)")}:
+    sync_columns = {row[1] for row in conn.execute("PRAGMA table_info(crawler_comment_sync)")}
+    if "last_synced_page" not in sync_columns:
         conn.execute("ALTER TABLE crawler_comment_sync ADD COLUMN last_synced_page INTEGER NOT NULL DEFAULT 0")
         # 只为已有完成标记、且本地数量吻合的旧任务恢复末页位置。
         conn.execute("""
@@ -319,6 +320,20 @@ def db_connect() -> sqlite3.Connection:
             WHERE next_page=0 AND expected_reply>0
               AND expected_reply=(SELECT COUNT(*) FROM comments WHERE comments.pid=crawler_comment_sync.pid)
         """, (COMMENT_PAGE_SIZE, COMMENT_PAGE_SIZE))
+    if "requested_at" not in sync_columns:
+        conn.execute("ALTER TABLE crawler_comment_sync ADD COLUMN requested_at INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE crawler_comment_sync ADD COLUMN visible_total INTEGER")
+        conn.execute("""CREATE INDEX idx_crawler_comment_requested ON crawler_comment_sync(requested_at,pid)
+                        WHERE requested_at>0 AND next_page>0""")
+        # 旧档案可能从未建立评论任务，也可能把缺页标为完成。正在处理的任务保留原进度和退避。
+        conn.execute("""
+            INSERT INTO crawler_comment_sync(pid,expected_reply,next_page,retry_at)
+            SELECT h.pid,h.reply,1,? FROM holes h LEFT JOIN crawler_comment_sync s ON s.pid=h.pid
+            WHERE h.reply>0 AND COALESCE(h.deleted,0)=0 AND (s.pid IS NULL OR s.next_page=0)
+              AND (SELECT COUNT(*) FROM comments c WHERE c.pid=h.pid)<h.reply
+            ON CONFLICT(pid) DO UPDATE SET expected_reply=excluded.expected_reply, next_page=1,
+                last_synced_page=0, retry_at=MAX(crawler_comment_sync.retry_at,excluded.retry_at)
+        """, (int(time.time()),))
     conn.commit()
     return conn
 
@@ -353,10 +368,14 @@ def save_comment(conn, c):
 
 
 def validate_post(post):
-    if (not isinstance(post, dict) or not isinstance(post.get("text"), str)
-            or any(type(post.get(k)) is not int or post[k] < minimum
-                   for k, minimum in (("pid", 1), ("timestamp", 1), ("reply", 0), ("likenum", 0)))):
-        raise CrawlError("upstream", "帖子编号、正文、时间或计数无效")
+    if not isinstance(post, dict) or type(post.get("pid")) is not int or post["pid"] <= 0:
+        raise CrawlError("upstream", "帖子编号无效")
+    for key, minimum in (("timestamp", 1), ("reply", 0), ("likenum", 0)):
+        if type(post.get(key)) is not int or post[key] < minimum:
+            raise CrawlError("upstream", f"pid={post['pid']} 的 {key} 无效")
+    image_only = post.get("type") == "image" and "text" in post and post["text"] is None
+    if not isinstance(post.get("text"), str) and not image_only:
+        raise CrawlError("upstream", f"pid={post['pid']} 的正文无效")
 
 
 def page_items(data, page):
@@ -415,20 +434,27 @@ def sync_post(conn, post, *, revisit=False, observed_at=None):
                 WHEN next_page>0 THEN next_page
                 ELSE MAX(1,last_synced_page) END,
             retry_at=CASE WHEN next_page>0 THEN retry_at ELSE excluded.retry_at END,
+            visible_total=CASE WHEN expected_reply=excluded.expected_reply THEN visible_total END,
+            requested_at=CASE WHEN excluded.expected_reply=0 THEN 0 ELSE requested_at END,
             last_synced_page=CASE WHEN expected_reply>excluded.expected_reply THEN 0 ELSE last_synced_page END
-        WHERE expected_reply<>excluded.expected_reply OR (? AND next_page=0 AND expected_reply>0)
+        WHERE expected_reply<>excluded.expected_reply
+           OR (? AND next_page=0 AND expected_reply>0 AND retry_at<=excluded.retry_at)
     """, (pid, reply, int(reply > 0), now, revisit))
 
 
-def discover(conn, credentials, progress):
+def discover(conn, credentials, progress, *, service_comments=False):
     """从首页翻到数据库水位。只有完整覆盖后才提交新帖，失败时下轮重试。"""
-    watermark = db_max_pid(conn)
+    latest = conn.execute("SELECT pid,timestamp FROM holes ORDER BY pid DESC LIMIT 1").fetchone()
+    watermark = latest[0] if latest else 0
+    limit = 100 if latest and latest[1] and time.time() - latest[1] > 3600 else PAGE_SIZE
     observed = {}
     newest = None
     oldest = None
     page = 1
+    if service_comments:
+        sync_comment_page(conn, credentials, prefer_requested=True)
     while True:
-        data = api_get(conn, "pku_hole", {"page": page, "limit": PAGE_SIZE}, credentials)
+        data = api_get(conn, "pku_hole", {"page": page, "limit": limit}, credentials)
         posts = valid_posts(data, page)
         if watermark and not posts and (page == 1 or data.get("last_page") is None):
             raise CrawlError("upstream", "帖子列表意外为空，保留原水位")
@@ -451,6 +477,8 @@ def discover(conn, credentials, progress):
         if type(last_page) is int and page >= last_page:
             break
         progress("syncing", f"追赶新帖，第 {page} 页", upstream_pid=newest)
+        if service_comments and page % (REQUESTS_PER_MINUTE - 1) == 0:
+            sync_comment_page(conn, credentials, prefer_requested=True)
         page += 1
 
     with conn:
@@ -530,7 +558,7 @@ def comment_page_data(data, pid, page):
     return comments, last_page, total
 
 
-def sync_comment_page(conn, credentials, *, prefer_followed=False):
+def sync_comment_page(conn, credentials, *, prefer_followed=False, prefer_requested=False):
     due = int(time.time())
     if conn.execute("SELECT comment_resume FROM crawler_request_gate WHERE id=1").fetchone()[0] > due:
         return False
@@ -540,7 +568,15 @@ def sync_comment_page(conn, credentials, *, prefer_followed=False):
     """
     order = " ORDER BY retry_at, pid DESC LIMIT 1"
     job = None
-    if prefer_followed:
+    if prefer_requested:
+        job = conn.execute(sql + " AND requested_at>0 ORDER BY requested_at,pid LIMIT 1", (due,)).fetchone()
+        if job is None:
+            job = conn.execute(sql + """
+                AND pid IN (SELECT pid FROM holes WHERE timestamp>=? AND COALESCE(deleted,0)=0)
+                AND NOT EXISTS (SELECT 1 FROM comments WHERE comments.pid=crawler_comment_sync.pid)
+                ORDER BY pid DESC LIMIT 1
+            """, (due, due - 2 * DAY)).fetchone()
+    elif prefer_followed:
         job = conn.execute(sql + " AND pid IN (SELECT pid FROM holes WHERE revisit_at IS NOT NULL)" + order,
                            (due,)).fetchone()
     if job is None:
@@ -563,7 +599,7 @@ def sync_comment_page(conn, credentials, *, prefer_followed=False):
         print(f"[comments] pid={pid} 延后重试，{exc}", flush=True)
         if exc.status == "auth":
             raise
-        return False
+        return exc.status == "upstream"  # 单帖错误已延后，其他帖仍可使用剩余名额。
 
     next_page = page + 1 if comments and page < last_page else 0
     with conn:
@@ -575,10 +611,14 @@ def sync_comment_page(conn, credentials, *, prefer_followed=False):
             if stored < (total if total is not None else reply):
                 next_page = 1
                 retry_at += 3600
+            elif stored < reply:
+                retry_at += DAY
         conn.execute("""
-            UPDATE crawler_comment_sync SET next_page=?, retry_at=?, last_synced_page=?
+            UPDATE crawler_comment_sync SET next_page=?, retry_at=?, last_synced_page=?, visible_total=?,
+                requested_at=CASE WHEN ?=0 THEN 0 WHEN requested_at>0 THEN ? ELSE 0 END
             WHERE pid=? AND expected_reply=? AND next_page=?
-        """, (next_page, retry_at, max(1, min(page, last_page)), pid, reply, page))
+        """, (next_page, retry_at, max(1, min(page, last_page)), total,
+              next_page, int(time.time()), pid, reply, page))
     return True
 
 
@@ -616,7 +656,7 @@ def maintain(conn, current):
     with conn:
         conn.execute("UPDATE crawler_refresh_progress SET recent_page=?, try_revisit=? WHERE id=1",
                      (page, not try_revisit))
-    for slot in range(COMMENT_PAGES_PER_ROUND):
+    for slot in range(COMMENT_PAGES_PER_ROUND - 1):
         if not sync_comment_page(conn, current, prefer_followed=slot == 0):
             break
 
@@ -658,7 +698,7 @@ def main():
             if conn is None:
                 conn = db_connect()
                 health["db_pid"] = db_max_pid(conn)
-            newest = discover(conn, current, progress)
+            newest = discover(conn, current, progress, service_comments=True)
             progress("ok", "新帖同步成功", last_success=int(time.time()),
                      db_pid=db_max_pid(conn), upstream_pid=newest)
         except sqlite3.Error as exc:

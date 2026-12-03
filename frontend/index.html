@@ -5011,7 +5011,9 @@ async function loadDetail(pidOverride){
 
   try{
     const data = await api(`/show?pid=${pid}`);
-    if(request === detailRequest) renderDetail(data, area);
+    if(request !== detailRequest) return;
+    renderDetail(data, area);
+    if(data.post) followDetailComments(pid, request, data, area);
   }catch(e){
     if(request !== detailRequest) return;
     area.innerHTML = `<div class="empty-state">
@@ -5046,12 +5048,41 @@ document.addEventListener('click', e => {
   copyText(pid).then(() => flash('success', `已复制洞号 #${pid}，正在跳转北大树洞`)).catch(() => {});
 });
 
-function renderDetail(data, area){
-  const post = data.post;
-  if(!post){
-    area.innerHTML = `<div class="empty-state"><div>未找到该帖子</div></div>`;
-    return;
+function detailCommentCount(data){
+  const stored = data.comments.length, reported = data.post.reply;
+  return stored === reported ? `${stored} 条` : `上游 ${reported} 条，已收录 ${stored} 条`;
+}
+
+async function followDetailComments(pid, request, data, area){
+  const sync = data.comment_sync;
+  if(!sync) return;
+  const due = sync.status === 'limited' && sync.retry_at <= Date.now() / 1000;
+  if(sync.status !== 'pending' && !due) return;
+  if(!GUEST_MODE){
+    try{ await api('/comments/request', {method:'POST', body:{pid}}, {retries:0}); }
+    catch(e){ /* 后台队列仍会继续处理 */ }
   }
+  const isCurrent = () => request === detailRequest && area.closest('#panel-detail.active');
+  for(let i=0; i<10; i++){
+    await new Promise(resolve => setTimeout(resolve, 30000));
+    if(!isCurrent()) return;
+    if(document.hidden) continue;
+    try{
+      const fresh = await api(`/show?pid=${pid}`, {}, {retries:0});
+      if(!isCurrent() || !fresh.post) return;
+      if(fresh.comments.length !== data.comments.length || fresh.post.reply !== data.post.reply ||
+         fresh.comment_sync?.status !== data.comment_sync?.status){
+        area.querySelector('.comments-head .count').textContent = detailCommentCount(fresh);
+        area.querySelector('.detail-reply-count').textContent = fmtNum(fresh.post.reply);
+        area.querySelector('.comment-list').innerHTML = detailCommentsHTML(fresh);
+      }
+      data = fresh;
+      if(fresh.comment_sync?.status !== 'pending') return;
+    }catch(e){ /* 下次轮询继续读取本站档案 */ }
+  }
+}
+
+function detailCommentsHTML(data){
   const comments = data.comments || [];
   function avatar(name){
     const n = (name||'A').trim();
@@ -5076,7 +5107,7 @@ function renderDetail(data, area){
     return { name: '', text: String(q) };
   }
   // 判断是否为洞主（树洞 API 中洞主的 name 为 "Alice" 或 "洞主"）
-  const commentsHTML = comments.length ? comments.map(c => {
+  const rows = comments.map(c => {
     const q = parseQuote(c.quote);
     const quoteName = q ? q.name : '';
     const quoteText = q ? q.text : '';
@@ -5096,7 +5127,25 @@ function renderDetail(data, area){
         <div class="ctext">${linkifyHoleIds(esc(c.text||''))}</div>
       </div>
     </div>`;
-  }).join('') : `<div class="empty-state" style="padding:32px"><div>暂无评论</div></div>`;
+  }).join('');
+  let notice = '';
+  if(comments.length < data.post.reply){
+    const sync = data.comment_sync;
+    if(sync?.status === 'pending') notice = '评论正在排队补采。';
+    else if(sync?.status === 'limited') notice = `上次同步时，树洞评论接口返回了 ${sync.visible_total} 条可读取的评论。`;
+    else notice = '本站尚未收录全部评论。';
+  }else if(!comments.length){
+    notice = '暂无评论';
+  }
+  return rows + (notice ? `<div class="empty-state" style="padding:24px"><div>${esc(notice)}</div></div>` : '');
+}
+
+function renderDetail(data, area){
+  const post = data.post;
+  if(!post){
+    area.innerHTML = `<div class="empty-state"><div>未找到该帖子</div></div>`;
+    return;
+  }
 
   const t = post.type || 'text';
   // 解析帖子图片
@@ -5130,7 +5179,7 @@ function renderDetail(data, area){
       <div class="detail-meta-row">
         <span>发布：<b>${fmtTime(post.timestamp)}</b></span>
         <span>收藏：<b>${fmtNum(post.likenum)}</b></span>
-        <span>评论：<b>${fmtNum(post.reply)}</b></span>
+        <span>评论：<b class="detail-reply-count">${fmtNum(post.reply)}</b></span>
         <button class="fav-btn" id="detailFavBtn" data-pid="${esc(post.pid)}" title="收藏到我的收藏">
           <svg viewBox="0 0 16 16" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 14s-5-3.5-5-7a2.8 2.8 0 015-1.8A2.8 2.8 0 0113 7c0 3.5-5 7-5 7z"/></svg>
           <span class="fav-label">收藏</span>
@@ -5146,9 +5195,9 @@ function renderDetail(data, area){
       <div class="comments-section">
         <div class="comments-head">
           <h3>评论</h3>
-          <span class="count">${comments.length} 条</span>
+          <span class="count" role="status">${detailCommentCount(data)}</span>
         </div>
-        <div class="comment-list">${commentsHTML}</div>
+        <div class="comment-list">${detailCommentsHTML(data)}</div>
       </div>
       <aside class="ai-summary-panel" id="aiSummaryPanel" hidden>
         <div class="ai-summary-head">

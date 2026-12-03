@@ -130,6 +130,74 @@ class CrawlerTests(unittest.TestCase):
                 crawler.discover(self.db, self.auth, Mock())
         self.assertEqual(self.db.execute("SELECT pid,likenum,reply FROM holes").fetchall(), [(7, 55, 8)])
 
+    def test_image_only_post_advances_discovery_and_queues_replies(self):
+        with self.db:
+            crawler.sync_post(self.db, post(10))
+        photo = post(11, reply=2, type="image", text=None, image_size=[320, 200])
+        self.patch(crawler, "_do_request", Mock(return_value={"data": [photo, post(10)]}))
+        self.assertEqual(crawler.discover(self.db, self.auth, Mock()), 11)
+        self.assertEqual(self.db.execute("SELECT text,reply FROM holes WHERE pid=11").fetchone(), (None, 2))
+        self.assertEqual(self.db.execute("SELECT next_page FROM crawler_comment_sync WHERE pid=11").fetchone(), (1,))
+        for bad in [dict(photo, type="text"), {k: v for k, v in photo.items() if k != "text"}]:
+            with self.assertRaises(crawler.CrawlError):
+                crawler.validate_post(bad)
+
+    def test_migration_repairs_missing_and_partial_archives_only_once(self):
+        with self.db:
+            for pid in range(1, 6):
+                crawler.sync_post(self.db, post(pid, reply=2))
+            self.db.execute("UPDATE holes SET deleted=1 WHERE pid=5")
+            self.db.execute("DROP TABLE crawler_comment_sync")
+            self.db.execute("""CREATE TABLE crawler_comment_sync(pid INTEGER PRIMARY KEY, expected_reply INTEGER,
+                            next_page INTEGER, retry_at INTEGER DEFAULT 0, last_synced_page INTEGER DEFAULT 0)""")
+            self.db.executemany("INSERT INTO crawler_comment_sync VALUES (?,2,?,?,?)",
+                                [(2, 0, 0, 1), (3, 2, self.now + 500, 1)])
+            for cid, pid in [(20, 2), (40, 4), (41, 4)]:
+                crawler.save_comment(self.db, comment(cid, pid))
+        with closing(crawler.db_connect()) as upgraded, upgraded:
+            jobs = upgraded.execute("SELECT pid,next_page,retry_at FROM crawler_comment_sync ORDER BY pid").fetchall()
+            self.assertEqual(jobs, [(1, 1, self.now), (2, 1, self.now), (3, 2, self.now + 500)])
+            upgraded.execute("UPDATE crawler_comment_sync SET next_page=0, visible_total=0 WHERE pid=1")
+        with closing(crawler.db_connect()) as reopened:
+            self.assertEqual(reopened.execute("SELECT next_page,visible_total FROM crawler_comment_sync WHERE pid=1")
+                             .fetchone(), (0, 0))
+
+    def test_opened_threads_precede_backlog_and_respect_upstream_visible_total(self):
+        with self.db:
+            for pid in (1, 2, 3):
+                crawler.sync_post(self.db, post(pid, reply=3))
+            self.db.execute("UPDATE crawler_comment_sync SET retry_at=0")
+            self.db.execute("UPDATE crawler_comment_sync SET requested_at=? WHERE pid IN (1,2)", (self.now - 10,))
+            self.db.execute("UPDATE crawler_comment_sync SET retry_at=? WHERE pid=1", (self.now + 600,))
+        request = self.patch(crawler, "_do_request", Mock(return_value={"data": [], "last_page": 1, "total": 0}))
+        self.assertTrue(crawler.sync_comment_page(self.db, self.auth, prefer_requested=True))
+        self.assertEqual(request.call_args.args[0], "pku_comment_v3/2")
+        with self.db:
+            crawler.sync_post(self.db, post(2, reply=3), revisit=True)
+        self.assertEqual(self.db.execute("""SELECT next_page,requested_at,visible_total,retry_at
+                            FROM crawler_comment_sync WHERE pid=2""").fetchone(), (0, 0, 0, self.now + crawler.DAY))
+        with self.db:
+            crawler.sync_post(self.db, post(2, reply=4))
+        self.assertEqual(self.db.execute("SELECT next_page,visible_total FROM crawler_comment_sync WHERE pid=2")
+                         .fetchone(), (1, None))
+
+    def test_comments_progress_even_when_discovery_fails_mid_catchup(self):
+        with self.db:
+            for pid in (1, 2):
+                crawler.sync_post(self.db, post(pid, reply=1, timestamp=self.now - crawler.DAY))
+        def fetch(path, params, credentials):
+            if path.startswith("pku_comment_v3/"):
+                pid = int(path.split("/")[1])
+                return {"data": [comment(pid, pid)], "total": 1}
+            self.assertEqual(params["limit"], 100)
+            page = params["page"]
+            return {"data": [post(12 - page, likenum=None if page == 5 else 0)]}
+        self.patch(crawler, "_do_request", fetch)
+        with self.assertRaises(crawler.CrawlError):
+            crawler.discover(self.db, self.auth, Mock(), service_comments=True)
+        self.assertEqual(self.db.execute("SELECT pid FROM comments ORDER BY pid").fetchall(), [(1,), (2,)])
+        self.assertEqual(crawler.db_max_pid(self.db), 2)
+
     def test_growing_thread_resumes_and_only_rereads_tail_after_completion(self):
         with self.db:
             crawler.sync_post(self.db, post(7, 50, 149))

@@ -811,16 +811,49 @@ function queryHot(days, limit, minLike, sort, offset = 0) {
   );
 }
 
+function commentCoverage(post, stored) {
+  if (stored >= post.reply) return { status: "complete" };
+  if (post.deleted || !db.pragma("table_info(crawler_comment_sync)").some(c => c.name === "requested_at")) {
+    return { status: "untracked" };
+  }
+  const job = queryOne("SELECT next_page, retry_at, visible_total FROM crawler_comment_sync WHERE pid=?", [post.pid]);
+  if (!job) return { status: "untracked" };
+  if (job.next_page > 0) return { status: "pending" };
+  if (job.visible_total != null && stored >= job.visible_total) {
+    return { status: "limited", visible_total: job.visible_total, retry_at: job.retry_at };
+  }
+  return { status: "untracked" };
+}
+
 function queryShow(pid) {
-  const post = queryOne(
-    "SELECT pid, text, type, timestamp, reply, likenum, tag, image_size, COALESCE(deleted,0) as deleted, COALESCE(category,'其他') as category FROM holes WHERE pid = ?", [pid]
-  );
-  if (!post) return null;
-  const comments = queryAll(
-    "SELECT cid, pid, text, timestamp, name, comment_id, quote FROM comments WHERE pid = ? ORDER BY cid ASC",
-    [pid]
-  );
-  return { post, comments };
+  return db.transaction(() => {
+    const post = queryOne(
+      "SELECT pid, text, type, timestamp, reply, likenum, tag, image_size, COALESCE(deleted,0) as deleted, COALESCE(category,'其他') as category FROM holes WHERE pid = ?", [pid]
+    );
+    if (!post) return null;
+    const comments = queryAll(
+      "SELECT cid, pid, text, timestamp, name, comment_id, quote FROM comments WHERE pid = ? ORDER BY cid ASC",
+      [pid]
+    );
+    return { post, comments, comment_sync: commentCoverage(post, comments.length) };
+  })();
+}
+
+// 阅读请求只给档案中缺页的任务排优先级，保留分页进度与已有冷却。
+function requestComments(pid) {
+  return db.transaction(() => {
+    const post = queryOne("SELECT pid,reply,deleted FROM holes WHERE pid=?", [pid]);
+    if (!post) throw new Error("帖子不存在");
+    const stored = queryOne("SELECT COUNT(*) AS n FROM comments WHERE pid=?", [pid]).n;
+    const coverage = commentCoverage(post, stored);
+    const now = Math.floor(Date.now() / 1000);
+    if (coverage.status === "pending" || (coverage.status === "limited" && coverage.retry_at <= now)) {
+      db.prepare(`UPDATE crawler_comment_sync SET requested_at=?, next_page=MAX(1,next_page)
+                  WHERE pid=? AND requested_at=0`).run(now, pid);
+      return { status: "pending" };
+    }
+    return coverage;
+  }).immediate();
 }
 
 function queryWeekPosts(days) {
@@ -1823,6 +1856,7 @@ function agentPost(pid, args) {
       result.comment_page_size = limit;
       result.next_comment_page = offset + comments.length < result.stored_comments ? page + 1 : null;
     }
+    result.comment_sync = commentCoverage(row, result.stored_comments);
     return result;
   })();
 }
@@ -3994,6 +4028,16 @@ const server = http.createServer(async (req, res) => {
 
     // 普通接口频率限制（访客密钥请求走独立共享桶，限额更高）
     if (!rateLimit(ip, false, isGuestEntry(req))) { sendError(res, 429, "请求过于频繁，每 IP 每分钟限 30 次"); return; }
+
+    if (route === "comments/request") {
+      if (req.method !== "POST") { sendError(res, 405, "Method Not Allowed"); return; }
+      if (isGuestEntry(req)) { sendError(res, 403, "此入口仅供只读访问"); return; }
+      const { pid } = JSON.parse((await readBody(req)) || "{}") || {};
+      if (!Number.isSafeInteger(pid) || pid < 1) { sendError(res, 400, "洞号无效"); return; }
+      ensureDb();
+      sendJson(res, 200, requestComments(pid));
+      return;
+    }
 
     // providers 等轻量接口不需要加载数据库，优先快速响应（全开放，读类免登录）
     if (route === "providers") {
