@@ -328,7 +328,7 @@ class CrawlerTests(unittest.TestCase):
             for pid in range(1, 131):
                 crawler.sync_post(self.db, post(pid, reply=1, timestamp=self.now - 3600 + pid))
             for pid in (200, 201):
-                crawler.sync_post(self.db, post(pid, reply=1, timestamp=self.now - 10 * crawler.DAY))
+                crawler.sync_post(self.db, post(pid, reply=1, likes=55, timestamp=self.now - 10 * crawler.DAY))
             self.db.execute("UPDATE crawler_comment_sync SET retry_at=0 WHERE pid>=200")
             self.db.execute("UPDATE holes SET deleted=1 WHERE pid=201")
         attempts = []
@@ -350,6 +350,25 @@ class CrawlerTests(unittest.TestCase):
         self.assertIn("pku_comment_v3/200", attempts)
         self.assertNotIn("pku_comment_v3/201", attempts)
         self.assertEqual(self.db.execute("SELECT count(*) FROM comments").fetchone()[0], 45)
+
+    def test_archived_gap_waits_for_fresh_feed_evidence_in_recovery(self):
+        stale = self.now - 6 * 3600
+        with self.db:
+            for pid in (8, 9):
+                crawler.sync_post(self.db, post(pid, reply=1, timestamp=stale), observed_at=stale)
+        request = self.patch(crawler, "_do_request", Mock())
+        self.assertFalse(crawler.sync_comment_page(self.db, self.auth, recent_days=1))
+        self.assertFalse(crawler.sync_comment_page(self.db, self.auth, prefer_requested=True))
+        request.assert_not_called()
+        request.side_effect = [{"data": [post(9, reply=1, timestamp=stale)]},
+                               {"data": [comment(9, 9)], "total": 1}]
+        crawler.refresh_page(self.db, self.auth, 51)
+        self.assertTrue(crawler.sync_comment_page(self.db, self.auth, recent_days=1))
+        self.assertEqual(self.db.execute("SELECT pid FROM comments").fetchall(), [(9,)])
+
+    def test_rejection_diagnostics_only_emit_fixed_terms(self):
+        self.assertEqual(crawler.refusal_detail({"data":{"message":"帖子不存在 private-detail"}}), "不存在")
+        self.assertEqual(crawler.refusal_detail({"error":"private-detail"}), "未提供可识别原因")
 
     def test_coverage_counts_empty_partial_and_complete_positive_threads(self):
         with self.db:
