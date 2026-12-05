@@ -91,6 +91,7 @@ class CrawlError(Exception):
         super().__init__(detail)
         self.status = status
         self.retry_after = retry_after
+        self.request_attempted = False
 
 
 def retry_after_seconds(value):
@@ -196,6 +197,7 @@ def api_get(conn, path, params, credentials, *, background=False):
     try:
         return _executor.submit(_do_request, path, params, credentials).result(timeout=HARD_TIMEOUT)
     except CrawlError as exc:
+        exc.request_attempted = True
         reason = exc.status
         cooldown = max(exc.retry_after, CREDENTIAL_RETRY.get(reason, 0),
                        ROUND_SLEEP if reason == "rate_limited" else 0)
@@ -344,6 +346,17 @@ def db_connect() -> sqlite3.Connection:
         """).fetchall()
         for pid, previous, total, checked_at in confirmed:
             raise_confirmed_reply(conn, pid, previous, total, checked_at)
+    progress_columns = {row[1] for row in conn.execute("PRAGMA table_info(crawler_refresh_progress)")}
+    if "coverage_round" not in progress_columns:
+        conn.execute("ALTER TABLE crawler_refresh_progress ADD COLUMN coverage_round INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE crawler_refresh_progress ADD COLUMN detail_resume INTEGER NOT NULL DEFAULT 0")
+        conn.execute("""UPDATE crawler_refresh_progress SET detail_resume=COALESCE((
+            SELECT CAST(paused_until AS INTEGER)+? FROM crawler_request_gate WHERE id=1
+            AND reason IN ('auth','expired','verification') AND paused_until>?
+        ),0) WHERE id=1""", (DAY, int(time.time()) - DAY))
+        # 旧版本拒绝后在一小时重试。按原失败时刻延长，保留已经过去的等待时间。
+        conn.execute("""UPDATE crawler_comment_sync SET retry_at=retry_at-3600+?
+                        WHERE next_page>0 AND last_error IN ('comments_auth','auth')""", (7 * DAY,))
     conn.commit()
     return conn
 
@@ -351,6 +364,17 @@ def db_connect() -> sqlite3.Connection:
 def db_max_pid(conn: sqlite3.Connection) -> int:
     row = conn.execute("SELECT MAX(pid) FROM holes").fetchone()
     return row[0] or 0
+
+
+def recent_comment_coverage(conn, now):
+    total, empty, partial = conn.execute("""
+        SELECT COUNT(*),COUNT(CASE WHEN stored=0 THEN 1 END),
+               COUNT(CASE WHEN stored>0 AND stored<reply THEN 1 END)
+        FROM (SELECT h.reply,(SELECT COUNT(*) FROM comments c WHERE c.pid=h.pid) AS stored
+              FROM holes h WHERE h.timestamp BETWEEN ? AND ? AND h.reply>0 AND COALESCE(h.deleted,0)=0)
+    """, (now - DAY, now)).fetchone()
+    return {"measured_at": now, "posts_with_replies": total, "empty": empty,
+            "partial": partial, "complete": total - empty - partial}
 
 
 def raise_confirmed_reply(conn, pid, previous, total, checked_at):
@@ -526,6 +550,9 @@ def refresh_page(conn, credentials, page, *, background=False):
 
 
 def refresh_due_post(conn, credentials):
+    now = int(time.time())
+    if conn.execute("SELECT detail_resume FROM crawler_refresh_progress WHERE id=1").fetchone()[0] > now:
+        return False
     job = conn.execute("""
         SELECT pid, revisit_at FROM holes
         WHERE revisit_at <= ? AND COALESCE(deleted,0)=0
@@ -540,14 +567,17 @@ def refresh_due_post(conn, credentials):
         if post["pid"] != pid:
             raise CrawlError("upstream", "详情返回的洞号与请求不符")
     except CrawlError as exc:
-        if exc.status not in ("auth", "missing", "upstream") or exc.retry_after:
+        if exc.status not in ("auth", "missing", "upstream") or (exc.status == "auth" and not exc.request_attempted):
             raise
-        wait = 7 * DAY if exc.status == "missing" else 3600
+        wait = max(exc.retry_after, 7 * DAY if exc.status in ("missing", "auth") else 3600)
         with conn:
             conn.execute("UPDATE holes SET revisit_at=? WHERE pid=? AND revisit_at=?",
                          (int(time.time()) + wait, pid, due))
+            if exc.status == "auth":
+                conn.execute("UPDATE crawler_refresh_progress SET detail_resume=MAX(detail_resume,?) WHERE id=1",
+                             (int(time.time()) + max(DAY, exc.retry_after),))
         print(f"[revisit] pid={pid} 延后重试，{exc}", flush=True)
-        if exc.status == "auth":
+        if exc.status == "auth" or exc.retry_after:
             raise
         return True  # 本轮已用掉一次维护请求
     with conn:
@@ -579,13 +609,14 @@ def comment_page_data(data, pid, page):
     return comments, last_page, total
 
 
-def sync_comment_page(conn, credentials, *, prefer_followed=False, prefer_requested=False):
+def sync_comment_page(conn, credentials, *, prefer_followed=False, prefer_requested=False, recent_days=0):
     due = int(time.time())
     if conn.execute("SELECT comment_resume FROM crawler_request_gate WHERE id=1").fetchone()[0] > due:
         return False
     sql = """
         SELECT pid, expected_reply, next_page FROM crawler_comment_sync
         WHERE next_page > 0 AND retry_at <= ?
+          AND EXISTS (SELECT 1 FROM holes h WHERE h.pid=crawler_comment_sync.pid AND COALESCE(h.deleted,0)=0)
     """
     order = " ORDER BY retry_at, pid DESC LIMIT 1"
     job = None
@@ -597,6 +628,16 @@ def sync_comment_page(conn, credentials, *, prefer_followed=False, prefer_reques
                 AND NOT EXISTS (SELECT 1 FROM comments WHERE comments.pid=crawler_comment_sync.pid)
                 ORDER BY pid DESC LIMIT 1
             """, (due, due - 2 * DAY)).fetchone()
+    elif recent_days:
+        # 在时间段内先处理等待最久的页，允许部分收录的长帖继续翻页。
+        job = conn.execute("""
+            SELECT s.pid,s.expected_reply,s.next_page FROM holes h
+            CROSS JOIN crawler_comment_sync s ON s.pid=h.pid
+            WHERE h.timestamp>=? AND COALESCE(h.deleted,0)=0 AND s.next_page>0 AND s.retry_at<=?
+            ORDER BY s.retry_at,h.pid LIMIT 1
+        """, (due - recent_days * DAY, due)).fetchone()
+        if job is None:
+            return False
     elif prefer_followed:
         job = conn.execute(sql + " AND pid IN (SELECT pid FROM holes WHERE revisit_at IS NOT NULL)" + order,
                            (due,)).fetchone()
@@ -610,13 +651,18 @@ def sync_comment_page(conn, credentials, *, prefer_followed=False, prefer_reques
                        {"page": page, "limit": COMMENT_PAGE_SIZE, "sort": "asc"}, credentials)
         comments, last_page, total = comment_page_data(data, pid, page)
     except CrawlError as exc:
-        if exc.status not in ("auth", "comments_auth", "upstream") or exc.retry_after:
+        denied = exc.status in ("auth", "comments_auth")
+        if exc.status not in ("auth", "comments_auth", "upstream") or (exc.retry_after and not denied):
+            raise
+        if denied and not exc.request_attempted:
+            if exc.status == "comments_auth":
+                return False
             raise
         with conn:
             conn.execute("""
                 UPDATE crawler_comment_sync SET retry_at=?, last_error=?
                 WHERE pid=? AND expected_reply=? AND next_page=?
-            """, (int(time.time()) + (3600 if exc.status in ("auth", "comments_auth") else 900),
+            """, (int(time.time()) + max(exc.retry_after, 7 * DAY if denied else 900),
                   exc.status, pid, reply, page))
         print(f"[comments] pid={pid} 延后重试，{exc}", flush=True)
         if exc.status == "auth":
@@ -672,7 +718,7 @@ def daily_refresh(conn):
     print(f"[daily] 回刷结束，最后处理页 {page}", flush=True)
 
 
-def maintain(conn, current):
+def refresh_metadata(conn, current):
     page, try_revisit = conn.execute("SELECT recent_page, try_revisit FROM crawler_refresh_progress WHERE id=1").fetchone()
     if not (try_revisit and refresh_due_post(conn, current)):
         has_posts = refresh_page(conn, current, page)
@@ -680,6 +726,33 @@ def maintain(conn, current):
     with conn:
         conn.execute("UPDATE crawler_refresh_progress SET recent_page=?, try_revisit=? WHERE id=1",
                      (page, not try_revisit))
+
+
+def maintain(conn, current):
+    now = int(time.time())
+    # 过去 72 小时内至少有 25 个到期且完全缺评的帖子时，转移既有请求名额。
+    backlog = conn.execute("""
+        SELECT 1 FROM holes h CROSS JOIN crawler_comment_sync s ON s.pid=h.pid
+        WHERE h.timestamp>=? AND h.reply>0 AND COALESCE(h.deleted,0)=0 AND s.next_page>0 AND s.retry_at<=?
+          AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.pid=h.pid)
+        LIMIT 1 OFFSET 24
+    """, (now - 3 * DAY, now)).fetchone()
+    if backlog:
+        step = conn.execute("SELECT coverage_round FROM crawler_refresh_progress WHERE id=1").fetchone()[0]
+        with conn:
+            conn.execute("UPDATE crawler_refresh_progress SET coverage_round=? WHERE id=1", ((step + 1) % 12,))
+        # 首页与读者各占一个请求。其余三个名额在评论、回访之间分配。
+        if step % 4 == 3:
+            refresh_metadata(conn, current)
+        else:
+            sync_comment_page(conn, current, recent_days=1)
+        sync_comment_page(conn, current, recent_days=1)
+        if step in (3, 11):
+            sync_comment_page(conn, current, prefer_followed=(step == 3))
+        else:
+            sync_comment_page(conn, current, recent_days=7)
+        return
+    refresh_metadata(conn, current)
     for slot in range(COMMENT_PAGES_PER_ROUND - 1):
         if not sync_comment_page(conn, current, prefer_followed=slot == 0):
             break
@@ -722,6 +795,9 @@ def main():
             if conn is None:
                 conn = db_connect()
                 health["db_pid"] = db_max_pid(conn)
+            now = int(time.time())
+            if now - health.get("comment_coverage_24h", {}).get("measured_at", 0) >= 900:
+                health["comment_coverage_24h"] = recent_comment_coverage(conn, now)
             newest = discover(conn, current, progress, service_comments=True)
             progress("ok", "新帖同步成功", last_success=int(time.time()),
                      db_pid=db_max_pid(conn), upstream_pid=newest)

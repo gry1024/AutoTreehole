@@ -300,6 +300,8 @@ class CrawlerTests(unittest.TestCase):
         with closing(crawler.db_connect()) as restarted:
             self.assertFalse(crawler.sync_comment_page(restarted, self.auth))
             self.assertEqual(send.call_count, 1)
+            self.assertEqual(restarted.execute("SELECT retry_at FROM crawler_comment_sync WHERE pid=2").fetchone()[0],
+                             self.now + 7 * crawler.DAY)
             response.json.return_value = {"success": True, "data": {"data": [post(3), post(2, reply=3)]}}
             self.assertEqual(crawler.discover(restarted, self.auth, Mock()), 3)
 
@@ -320,6 +322,62 @@ class CrawlerTests(unittest.TestCase):
             self.advance(blocked.exception.retry_after)
             response.status_code, response.headers = 200, {}
             response.json.return_value = {"success": False, "code": 40008}
+
+    def test_backlog_shares_the_same_slots_between_new_recent_and_archived_threads(self):
+        with self.db:
+            for pid in range(1, 131):
+                crawler.sync_post(self.db, post(pid, reply=1, timestamp=self.now - 3600 + pid))
+            for pid in (200, 201):
+                crawler.sync_post(self.db, post(pid, reply=1, timestamp=self.now - 10 * crawler.DAY))
+            self.db.execute("UPDATE crawler_comment_sync SET retry_at=0 WHERE pid>=200")
+            self.db.execute("UPDATE holes SET deleted=1 WHERE pid=201")
+        attempts = []
+        def fetch(path, params, credentials):
+            attempts.append(path)
+            if path == "pku_hole":
+                return {"data": [post(130, reply=1)]}
+            pid = int(path.split("/")[1])
+            return {"total": 1, "data": [comment(pid, pid)]}
+        self.patch(crawler, "_do_request", fetch)
+        for _ in range(12):
+            start = len(attempts)
+            crawler.discover(self.db, self.auth, Mock(), service_comments=True)
+            crawler.maintain(self.db, self.auth)
+            self.assertLessEqual(len(attempts) - start, 5)
+        self.assertEqual(attempts.count("pku_hole"), 15)
+        self.assertIn("pku_comment_v3/1", attempts)
+        self.assertIn("pku_comment_v3/130", attempts)
+        self.assertIn("pku_comment_v3/200", attempts)
+        self.assertNotIn("pku_comment_v3/201", attempts)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM comments").fetchone()[0], 45)
+
+    def test_coverage_counts_empty_partial_and_complete_positive_threads(self):
+        with self.db:
+            for pid in range(1, 7):
+                crawler.sync_post(self.db, post(pid, reply=2))
+            self.db.execute("UPDATE holes SET deleted=1 WHERE pid=4")
+            self.db.execute("UPDATE holes SET reply=0 WHERE pid=5")
+            self.db.execute("UPDATE holes SET timestamp=? WHERE pid=6", (self.now - crawler.DAY - 1,))
+            for cid, pid in ((1, 2), (2, 3), (3, 3)):
+                crawler.save_comment(self.db, comment(cid, pid))
+        self.assertEqual(crawler.recent_comment_coverage(self.db, self.now),
+                         dict(measured_at=self.now, posts_with_replies=3, empty=1, partial=1, complete=1))
+
+    def test_detail_access_denial_rests_the_endpoint_and_the_post_across_restarts(self):
+        with self.db:
+            for pid in (1, 2):
+                crawler.sync_post(self.db, post(pid, likes=55))
+            self.db.execute("UPDATE holes SET revisit_at=0")
+        request = self.patch(crawler, "_do_request", Mock(side_effect=crawler.CrawlError("auth", "denied")))
+        with self.assertRaises(crawler.CrawlError):
+            crawler.refresh_due_post(self.db, self.auth)
+        with closing(crawler.db_connect()) as db:
+            self.assertEqual(db.execute("SELECT detail_resume FROM crawler_refresh_progress").fetchone()[0],
+                             self.now + crawler.DAY)
+            self.assertEqual(db.execute("SELECT max(revisit_at) FROM holes").fetchone()[0], self.now + 7*crawler.DAY)
+            self.advance(901)
+            self.assertFalse(crawler.refresh_due_post(db, self.auth))
+            self.assertEqual(request.call_count, 1)
 
     def test_daily_refresh_resumes_failed_page(self):
         self.patch(crawler, "DAILY_REFRESH_TARGET", 75)
